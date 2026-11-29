@@ -181,6 +181,7 @@ class R4Det(MVXFasterRCNN):
                  test_cfg=None,
                  instance_feature_fusion_layer=None,
                  temporal_fusion=None,
+                 visualize_on_test=True,
                  **kwargs):
         super(R4Det, self).__init__(train_cfg=train_cfg, test_cfg=test_cfg, **kwargs)
         HEADS.module_dict['StandardRoIHead'] = StandardRoIHead
@@ -210,7 +211,7 @@ class R4Det(MVXFasterRCNN):
         else:
             self.pts_dim = None
             warnings.warn("pts_voxel_encoder is None, pts_dim cannot be determined.")
-        self.visualize_on_test = True
+        self.visualize_on_test = bool(visualize_on_test)
         self.bev_h_ = bev_h_
         self.bev_w_ = bev_w_
         self.img_channels = img_channels
@@ -359,6 +360,9 @@ class R4Det(MVXFasterRCNN):
                 continue
             global_idx_offset = sum(num_pos_per_img[:i])
             cam2lidar = torch.tensor(np.linalg.inv(img_meta['lidar2cam']), device=device, dtype=torch.float32)
+            if 'lidar_aug_matrix' in img_meta:
+                lidar_aug = torch.tensor(img_meta['lidar_aug_matrix'], device=device, dtype=torch.float32)
+                cam2lidar = lidar_aug @ cam2lidar
             intrins_matrix = torch.tensor(img_meta['cam2img'], device=device, dtype=torch.float32)
             aug_post_rot = torch.tensor(img_meta['cam_aware'][3][:2, :2], device=device, dtype=torch.float32)
             aug_post_tran = torch.tensor(img_meta['cam_aware'][4][:2], device=device, dtype=torch.float32)
@@ -657,12 +661,13 @@ class R4Det(MVXFasterRCNN):
                                                                   depth, input_points, projection)
             end_time = time.time()
 
-            feature_sum = [torch.sum(all_decorated_points[i][:, 5:], dim=1) for i in range(B)]
-            topk_indice = [torch.topk(feature_sum[i], 200)[1] for i in range(B)]
-            decorated_points_vis = [all_decorated_points[i][topk_indice[i]] for i in range(B)]
-            self.draw_pts_completion(img_metas, decorated_points_vis, points_vis, gt_bboxes_3d, gt_labels_3d,
-                                     plot_mode='context_voxelpainting',
-                                     points_type='voxelpainting')
+            if self.training or self.visualize_on_test:
+                feature_sum = [torch.sum(all_decorated_points[i][:, 5:], dim=1) for i in range(B)]
+                topk_indice = [torch.topk(feature_sum[i], 200)[1] for i in range(B)]
+                decorated_points_vis = [all_decorated_points[i][topk_indice[i]] for i in range(B)]
+                self.draw_pts_completion(img_metas, decorated_points_vis, points_vis, gt_bboxes_3d, gt_labels_3d,
+                                         plot_mode='context_voxelpainting',
+                                         points_type='voxelpainting')
             all_decorated_points = [all_decorated_points[i][:, self.pts_dim:] for i in range(B)]
             paint_bev = [x.view(1, h, w, z, -1) for x in all_decorated_points]
             paint_bev = torch.cat(paint_bev, dim=0)  # B H W Z C
@@ -1002,24 +1007,25 @@ class R4Det(MVXFasterRCNN):
 
         # visualization for test stage
         threshold = 0.3
-        if gt_bboxes_3d is not None and self.use_box3d_supervision:
-            if img.dim() == 3 and img.size(0)== 3: img = img.unsqueeze(0)
-            if not isinstance(points, list): points = [points]
-            self.draw_gt_pred_figures_3d(points, img, gt_bboxes_3d, gt_labels_3d, img_metas, False, threshold, outs_pts=outs_pts)
-        else: # vanilla testing method
-            self.vis_time_box3d += 1
-            if self.vis_time_box3d % self.SAVE_INTERVALS == 0:
-                figures_path_det3d = self.figures_path_det3d_test
-                input_img = np.array(img.cpu()).transpose(1,2,0)
-                input_img = input_img*self.std[None, None, :] + self.mean[None, None, :]
-                pred_bboxes_3d = bbox_pts[0]['boxes_3d']
-                pred_scores_3d = bbox_pts[0]['scores_3d']
-                pred_bboxes_3d = pred_bboxes_3d[pred_scores_3d>threshold].to('cpu')
-                proj_mat = img_metas[0]["final_lidar2img"] # update lidar2img
-                img_name = img_metas[0]['filename'].split('/')[-1].split('.')[0]
-                # project 3D bboxes to image and get show figures
-                if len(pred_bboxes_3d) == 0: pred_bboxes_3d = None
-                filename = str(self.vis_time_box3d) + '_' + img_name + '_det3d'
+        if self.visualize_on_test:
+            if gt_bboxes_3d is not None and self.use_box3d_supervision:
+                if img.dim() == 3 and img.size(0)== 3: img = img.unsqueeze(0)
+                if not isinstance(points, list): points = [points]
+                self.draw_gt_pred_figures_3d(points, img, gt_bboxes_3d, gt_labels_3d, img_metas, False, threshold, outs_pts=outs_pts)
+            else: # vanilla testing method
+                self.vis_time_box3d += 1
+                if self.vis_time_box3d % self.SAVE_INTERVALS == 0:
+                    figures_path_det3d = self.figures_path_det3d_test
+                    input_img = np.array(img.cpu()).transpose(1,2,0)
+                    input_img = input_img*self.std[None, None, :] + self.mean[None, None, :]
+                    pred_bboxes_3d = bbox_pts[0]['boxes_3d']
+                    pred_scores_3d = bbox_pts[0]['scores_3d']
+                    pred_bboxes_3d = pred_bboxes_3d[pred_scores_3d>threshold].to('cpu')
+                    proj_mat = img_metas[0]["final_lidar2img"] # update lidar2img
+                    img_name = img_metas[0]['filename'].split('/')[-1].split('.')[0]
+                    # project 3D bboxes to image and get show figures
+                    if len(pred_bboxes_3d) == 0: pred_bboxes_3d = None
+                    filename = str(self.vis_time_box3d) + '_' + img_name + '_det3d'
 
         return bbox_list
 
@@ -1144,7 +1150,8 @@ class R4Det(MVXFasterRCNN):
             bbox_results = self.img_roi_head._bbox_forward_train(img_feats, sampling_results,
                                                                  gt_bboxes, gt_labels,
                                                                  img_metas)
-            losses.update(bbox_results['loss_bbox'])
+            for loss_name, loss_val in bbox_results['loss_bbox'].items():
+                losses[f'img_rcnn_{loss_name}'] = loss_val
 
         # mask head forward and loss
         if self.img_roi_head.with_mask:

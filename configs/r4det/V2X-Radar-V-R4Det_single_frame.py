@@ -71,23 +71,23 @@ use_radar_depth = True
 freeze_depths = False
 freeze_radars = False
 use_grid_mask = False
-freeze_images = True
+freeze_images = False
 camera_stream = 'LSS'
 loss_depth_prob = 0.1
 loss_bev_seg = 0.1
-loss_range_seg = 0.1
+loss_range_seg = 0.0
 use_inst_supervision = True
 
-# Image augmentation (1920x1080 V2X-Radar-V -> 480x640 R4Det input)
+# Image augmentation (1920x1080 16:9 V2X-Radar-V -> 384x640 R4Det input, avoiding 120px black pad)
 img_norm_cfg = dict(
     mean=[103.530, 116.280, 123.675],
     std=[1.0, 1.0, 1.0],
     to_rgb=False,
 )
 ida_aug_conf = {
-    'resize_lim': (0.36, 0.46),
-    'final_dim': (480, 640),
-    'final_dim_test': (480, 640),
+    'resize_lim': (0.34, 0.44),
+    'final_dim': (384, 640),
+    'final_dim_test': (384, 640),
     'bot_pct_lim': (0.0, 0.0),
     'top_pct_lim': (0.0, 0.1),
     'rot_lim': (-2.7, 2.7),
@@ -143,6 +143,7 @@ model = dict(
     freeze_images=freeze_images,
     freeze_depths=freeze_depths,
     freeze_radars=freeze_radars,
+    visualize_on_test=False,
     camera_stream=camera_stream,
     point_cloud_range=point_cloud_range,
     grid_config=grid_config,
@@ -206,7 +207,7 @@ model = dict(
         depth=50,
         num_stages=4,
         out_indices=(0, 1, 2, 3),
-        frozen_stages=1,
+        frozen_stages=3,
         norm_cfg=dict(type='BN', requires_grad=False),
         norm_eval=True,
         style='caffe'),
@@ -245,7 +246,7 @@ model = dict(
         base_channel=_dim_,
         mask_thre_train=0.95,
         mask_thre_test=0.70,
-        loss_box=loss_range_seg,
+        loss_box=0.1,
         loss_seg=loss_range_seg),
     pts_voxel_layer=dict(
         max_num_points=10,
@@ -385,7 +386,10 @@ model = dict(
         feat_channels=_dim_,
         use_direction_classifier=True,
         dir_offset=0.0,
-        dir_limit_offset=1.0,
+        dir_limit_offset=0.0,
+        use_iou_branch=True,
+        iou_rectify_alpha=0.5,
+        loss_iou_weight=1.0,
         anchor_generator=dict(
             type='Anchor3DRangeGenerator',
             ranges=[
@@ -394,7 +398,8 @@ model = dict(
                 [0, -39.68, -2.098, 69.12, 39.68, -2.098],
                 [0, -39.68, -2.087, 69.12, 39.68, -2.087],
             ],
-            sizes=[[0.67, 0.64, 1.70], [0.76, 1.61, 1.60], [1.80, 4.23, 1.60], [2.70, 11.19, 3.14]],
+            # mmdet3d 1.0.0rc4 LiDARInstance3DBoxes uses [dx(length), dy(width), dz(height)]
+            sizes=[[0.64, 0.67, 1.70], [1.61, 0.76, 1.60], [4.23, 1.80, 1.60], [11.19, 2.70, 3.14]],
             rotations=[0, 1.57],
             reshape_out=False),
         assigner_per_size=True,
@@ -505,8 +510,8 @@ model = dict(
             nms_pre=1000,
             nms_post=num_3d_proposals,
             max_num=num_3d_proposals,
-            score_thr=0.0,
-            nms_thr=0.2,
+            score_thr=0.05,
+            nms_thr=0.5,
             min_bbox_size=0)),
 )
 
@@ -552,7 +557,7 @@ train_pipeline = [
         data_root=data_root,
         allow_missing=True,
         fallback_to_radar=True,
-        my_depth_shape=(60, 80)),
+        my_depth_shape=(48, 80)),
     dict(type='GenerateBoxMasksFrom2D', data_root=data_root),
     dict(type='gen2DMask', use_seg=False, use_softlabel=False, is_train=True),
     dict(type='DefaultFormatBundle3D', class_names=class_names),
@@ -658,6 +663,8 @@ optimizer = dict(
             'ifgd_fusion.conv_gamma': dict(lr_mult=0.1),
             'ifgd_fusion.conv_beta': dict(lr_mult=0.1),
             'ifgd_fusion.ebev_bn': dict(lr_mult=0.1),
+            'img_backbone': dict(lr_mult=0.2),
+            'img_neck': dict(lr_mult=0.2),
         }))
 optimizer_config = dict(grad_clip=dict(max_norm=35, norm_type=2))
 runner = dict(type='EpochBasedRunner', max_epochs=max_epochs)

@@ -259,6 +259,7 @@ def main() -> None:
     cfg = Config.fromfile(args.config)
     cfg.model.pretrained = None
     cfg.model.train_cfg = None
+    cfg.model.visualize_on_test = False
     cfg.model.meta_info = {
         "figures_path": str(out_dir / "figures"),
         "project_name": "V2X-Radar-V-R4Det-eval",
@@ -409,6 +410,17 @@ def main() -> None:
         proto: evaluate_v2x_radar_v(gt_records, pred_records, protocol=proto, score_thr=args.score_thr)
         for proto in protocols
     }
+    pcr = cfg.get("point_cloud_range", None)
+    metrics_in_range = (
+        {
+            proto: evaluate_v2x_radar_v(
+                gt_records, pred_records, protocol=proto, score_thr=args.score_thr, eval_range=pcr
+            )
+            for proto in protocols
+        }
+        if pcr is not None
+        else {}
+    )
 
     curve_rel = None
     curve_info = None
@@ -432,6 +444,7 @@ def main() -> None:
         "results_pkl": str(results_pkl),
         "training_curves": curve_info,
         "metrics": metrics_by_protocol,
+        "metrics_in_bev_range": metrics_in_range,
     }
     metrics_path = out_dir / "eval_metrics.json"
     metrics_path.write_text(json.dumps(eval_report, indent=2) + "\n", encoding="utf-8")
@@ -440,7 +453,9 @@ def main() -> None:
 
     print(f"EVAL_OK frames={len(dataset)} elapsed={elapsed:.2f}s")
     for proto, m in metrics_by_protocol.items():
-        print(f"  [{proto}] mAP_3D_primary={m['mAP_3d_primary_r40']} mAP_BEV_primary={m['mAP_bev_primary_r40']}")
+        print(f"  [{proto} | all]      mAP_3D_primary={m['mAP_3d_primary_r40']} mAP_BEV_primary={m['mAP_bev_primary_r40']}")
+    for proto, m in metrics_in_range.items():
+        print(f"  [{proto} | in_range] mAP_3D_primary={m['mAP_3d_primary_r40']} mAP_BEV_primary={m['mAP_bev_primary_r40']}")
     print(f"  metrics:  {metrics_path}")
     print(f"  showcase: {index_html}")
 

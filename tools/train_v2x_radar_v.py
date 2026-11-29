@@ -60,6 +60,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--samples-per-gpu", type=int, default=None, help="Override batch size.")
     parser.add_argument("--workers-per-gpu", type=int, default=None, help="Override num_workers.")
     parser.add_argument("--lr", type=float, default=None, help="Override base learning rate.")
+    parser.add_argument("--warmup-iters", type=int, default=400, help="Linear warmup update steps (0 disables).")
+    parser.add_argument("--warmup-ratio", type=float, default=0.1, help="Initial LR ratio during linear warmup.")
+    parser.add_argument(
+        "--reset-keys",
+        nargs="*",
+        default=[],
+        help="State-dict key prefixes to skip when --load-from warm-starting (e.g. pts_bbox_head.conv_reg pts_bbox_head.conv_dir_cls).",
+    )
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
     parser.add_argument("--deterministic", action="store_true", help="Set cudnn deterministic.")
     parser.add_argument("--no-aug", action="store_true", help="Disable random train aug (useful for Stage 3 fixed-sample overfit).")
@@ -256,10 +264,20 @@ def main() -> None:
     if args.load_from and not args.resume_from:
         ckpt = torch.load(args.load_from, map_location="cpu")
         state_dict = ckpt.get("state_dict", ckpt)
+        skipped_reset_keys: List[str] = []
+        if args.reset_keys:
+            filtered_sd = {}
+            for k, v in state_dict.items():
+                if any(k.startswith(pref) or pref in k for pref in args.reset_keys):
+                    skipped_reset_keys.append(k)
+                else:
+                    filtered_sd[k] = v
+            state_dict = filtered_sd
         incomp = model.load_state_dict(state_dict, strict=False)
         load_info = {
             "mode": "load_from",
             "path": args.load_from,
+            "reset_keys_skipped": skipped_reset_keys,
             "missing_keys": list(incomp.missing_keys),
             "unexpected_keys": list(incomp.unexpected_keys),
         }
@@ -338,10 +356,26 @@ def main() -> None:
         weight_decay=base_wd,
     )
     max_epochs = int(cfg.runner.max_epochs)
-    min_lr = float(cfg.optimizer.lr) * float(cfg.lr_config.get("min_lr_ratio", 1e-5))
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=max(max_epochs, 1), eta_min=min_lr
-    )
+    grad_accum = max(1, int(args.grad_accum_steps))
+    total_batches = len(loader)
+    updates_per_epoch = max(1, math.ceil(total_batches / float(grad_accum)))
+    total_updates = max(1, max_epochs * updates_per_epoch)
+    min_lr_ratio = float(cfg.lr_config.get("min_lr_ratio", 1e-5))
+    warmup_iters = max(0, min(int(args.warmup_iters), max(total_updates - 1, 0)))
+    warmup_ratio = float(args.warmup_ratio)
+
+    def _lr_lambda(step: int) -> float:
+        if warmup_iters > 0 and step < warmup_iters:
+            return warmup_ratio + (1.0 - warmup_ratio) * (float(step) / float(warmup_iters))
+        if total_updates <= warmup_iters:
+            return 1.0
+        progress = min(
+            1.0,
+            max(0.0, float(step - warmup_iters) / float(max(total_updates - warmup_iters, 1))),
+        )
+        return min_lr_ratio + 0.5 * (1.0 - min_lr_ratio) * (1.0 + math.cos(math.pi * progress))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
 
     amp_dtype = torch.bfloat16 if (args.amp_dtype == "bf16" and torch.cuda.is_bf16_supported()) else torch.float16
     use_scaler = bool(args.amp and amp_dtype == torch.float16)
@@ -409,8 +443,6 @@ def main() -> None:
             if isinstance(module, torch.nn.modules.batchnorm._BatchNorm):
                 module.eval()
 
-    grad_accum = max(1, int(args.grad_accum_steps))
-    total_batches = len(loader)
     for epoch in range(start_epoch, max_epochs):
         ep_losses: List[float] = []
         ep_grad_norms: List[float] = []
@@ -481,6 +513,7 @@ def main() -> None:
                     optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
                 global_step += 1
+                scheduler.step()
 
             lr_now = float(optimizer.param_groups[0]["lr"])
             ep_losses.append(log_vars["total_loss"])
@@ -532,7 +565,6 @@ def main() -> None:
                         flush=True,
                     )
 
-        scheduler.step()
         ep_mean_loss = float(np.mean(ep_losses)) if ep_losses else float("nan")
         ep_mean_grad = float(np.mean(ep_grad_norms)) if ep_grad_norms else float("nan")
         epoch_losses.append(

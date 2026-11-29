@@ -1,6 +1,8 @@
 
 import numpy as np
 import torch
+import torch.nn.functional as F
+from mmcv.ops import box_iou_rotated
 from mmcv.runner import BaseModule, force_fp32
 from torch import nn as nn
 
@@ -67,6 +69,9 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
                  loss_bbox=dict(
                      type='SmoothL1Loss', beta=1.0 / 9.0, loss_weight=2.0),
                  loss_dir=dict(type='CrossEntropyLoss', loss_weight=0.2),
+                 use_iou_branch=False,
+                 iou_rectify_alpha=0.5,
+                 loss_iou_weight=1.0,
                  init_cfg=None):
         super().__init__(init_cfg=init_cfg)
         self.in_channels = in_channels
@@ -101,6 +106,10 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
         self.loss_cls = build_loss(loss_cls)
         self.loss_bbox = build_loss(loss_bbox)
         self.loss_dir = build_loss(loss_dir)
+        self.use_iou_branch = bool(use_iou_branch)
+        self.iou_rectify_alpha = float(iou_rectify_alpha)
+        self.loss_iou_weight = float(loss_iou_weight)
+        self._last_iou_preds = None
         self.fp16_enabled = False
 
         self._init_layers()
@@ -139,6 +148,8 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
         if self.use_direction_classifier:
             self.conv_dir_cls = nn.Conv2d(self.feat_channels,
                                           self.num_anchors * 2, 1)
+        if self.use_iou_branch:
+            self.conv_iou = nn.Conv2d(self.feat_channels, self.num_anchors, 1)
 
     def forward_single(self, x):
         """Forward function on a single-scale feature map.
@@ -176,7 +187,13 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
             first_feat = feats[0]
 
 
-        return multi_apply(self.forward_single, feats)
+        cls_scores, bbox_preds, dir_cls_preds = multi_apply(
+            self.forward_single, feats)
+        if self.use_iou_branch:
+            self._last_iou_preds = [self.conv_iou(f) for f in feats]
+        else:
+            self._last_iou_preds = None
+        return cls_scores, bbox_preds, dir_cls_preds
 
     def get_anchors(self, featmap_sizes, input_metas, device='cuda'):
         """Get anchors according to feature map sizes.
@@ -388,8 +405,64 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
             dir_targets_list,
             dir_weights_list,
             num_total_samples=num_total_samples)
-        return dict(
+        loss_dict = dict(
             loss_cls=losses_cls, loss_bbox=losses_bbox, loss_dir=losses_dir)
+
+        if self.use_iou_branch and self._last_iou_preds is not None:
+            losses_iou = []
+            for lvl_idx, iou_pred in enumerate(self._last_iou_preds):
+                iou_pred_flat = iou_pred.permute(0, 2, 3, 1).reshape(-1).float()
+                labels_flat = labels_list[lvl_idx].reshape(-1)
+                pos_inds = ((labels_flat >= 0) &
+                            (labels_flat < self.num_classes)).nonzero(
+                                as_tuple=False).reshape(-1)
+                if len(pos_inds) > 0:
+                    bbox_pred_flat = bbox_preds[lvl_idx].permute(
+                        0, 2, 3, 1).reshape(-1, self.box_code_size)
+                    bbox_targets_flat = bbox_targets_list[lvl_idx].reshape(
+                        -1, self.box_code_size)
+                    anchors_lvl = torch.cat([
+                        a[lvl_idx].reshape(-1, self.box_code_size)
+                        for a in anchor_list
+                    ], dim=0).to(device)
+                    pred_boxes = self.bbox_coder.decode(
+                        anchors_lvl[pos_inds].float(),
+                        bbox_pred_flat[pos_inds].detach().float())
+                    gt_boxes = self.bbox_coder.decode(
+                        anchors_lvl[pos_inds].float(),
+                        bbox_targets_flat[pos_inds].float())
+                    bev_p = pred_boxes[:, [0, 1, 3, 4, 6]].contiguous()
+                    bev_g = gt_boxes[:, [0, 1, 3, 4, 6]].contiguous()
+                    bev_iou = box_iou_rotated(
+                        bev_p, bev_g, aligned=True).clamp(0.0, 1.0)
+                    area_p = (pred_boxes[:, 3] * pred_boxes[:, 4]).clamp(min=1e-6)
+                    area_g = (gt_boxes[:, 3] * gt_boxes[:, 4]).clamp(min=1e-6)
+                    bev_inter = bev_iou * (area_p + area_g) / (1.0 + bev_iou).clamp(min=1e-6)
+                    z_inter = (
+                        torch.minimum(pred_boxes[:, 2] + pred_boxes[:, 5],
+                                      gt_boxes[:, 2] + gt_boxes[:, 5]) -
+                        torch.maximum(pred_boxes[:, 2], gt_boxes[:, 2])
+                    ).clamp(min=0.0)
+                    inter_3d = bev_inter * z_inter
+                    vol_p = area_p * pred_boxes[:, 5].clamp(min=1e-6)
+                    vol_g = area_g * gt_boxes[:, 5].clamp(min=1e-6)
+                    iou_3d = (
+                        inter_3d / (vol_p + vol_g - inter_3d).clamp(min=1e-6)
+                    ).clamp(0.0, 1.0).detach()
+                    loss_iou_lvl = (
+                        F.smooth_l1_loss(
+                            iou_pred_flat[pos_inds].sigmoid(),
+                            iou_3d,
+                            beta=1.0 / 9.0,
+                            reduction='sum') /
+                        max(float(num_total_samples), 1.0) *
+                        self.loss_iou_weight)
+                else:
+                    loss_iou_lvl = iou_pred_flat.sum() * 0.0
+                losses_iou.append(loss_iou_lvl)
+            loss_dict['loss_iou'] = losses_iou
+
+        return loss_dict
 
     def get_bboxes(self,
                    cls_scores,
@@ -433,10 +506,16 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
             dir_cls_pred_list = [
                 dir_cls_preds[i][img_id].detach() for i in range(num_levels)
             ]
+            iou_pred_list = (
+                [self._last_iou_preds[i][img_id].detach()
+                 for i in range(num_levels)]
+                if (self.use_iou_branch and self._last_iou_preds is not None)
+                else None)
             input_meta = input_metas[img_id]
             proposals = self.get_bboxes_single(cls_score_list, bbox_pred_list,
                                                dir_cls_pred_list, mlvl_anchors,
-                                               input_meta, cfg, rescale)
+                                               input_meta, cfg, rescale,
+                                               iou_preds=iou_pred_list)
             result_list.append(proposals)
         return result_list
 
@@ -447,7 +526,8 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
                           mlvl_anchors,
                           input_meta,
                           cfg=None,
-                          rescale=False):
+                          rescale=False,
+                          iou_preds=None):
         """Get bboxes of single branch.
 
         Args:
@@ -473,8 +553,8 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
         mlvl_bboxes = []
         mlvl_scores = []
         mlvl_dir_scores = []
-        for cls_score, bbox_pred, dir_cls_pred, anchors in zip(
-                cls_scores, bbox_preds, dir_cls_preds, mlvl_anchors):
+        for lvl_idx, (cls_score, bbox_pred, dir_cls_pred, anchors) in enumerate(
+                zip(cls_scores, bbox_preds, dir_cls_preds, mlvl_anchors)):
             assert cls_score.size()[-2:] == bbox_pred.size()[-2:]
             assert cls_score.size()[-2:] == dir_cls_pred.size()[-2:]
             dir_cls_pred = dir_cls_pred.permute(1, 2, 0).reshape(-1, 2)
@@ -486,6 +566,12 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
                 scores = cls_score.sigmoid()
             else:
                 scores = cls_score.softmax(-1)
+            if self.use_iou_branch and iou_preds is not None:
+                iou_scores = iou_preds[lvl_idx].permute(
+                    1, 2, 0).reshape(-1, 1).float().sigmoid().clamp(1e-4, 1.0)
+                alpha = self.iou_rectify_alpha
+                scores = (scores.float().pow(1.0 - alpha) *
+                          iou_scores.pow(alpha)).to(scores.dtype)
 
             bbox_pred = bbox_pred.permute(1, 2,
                                           0).reshape(-1, self.box_code_size)

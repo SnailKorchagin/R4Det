@@ -40,6 +40,15 @@ V2X_CLASS_TO_BENCHMARK: Dict[str, str] = {
     "Cyclist": "Cyclist",
 }
 
+TJ4D_CLASS_TO_COMPAT: Dict[str, str] = {
+    "Car": "Car",
+    "Van": "Car",
+    "Truck": "Truck",
+    "Bus": "Truck",
+    "Pedestrian": "Pedestrian",
+    "Cyclist": "Cyclist",
+}
+
 
 def compute_bev_and_3d_iou_lidar(
     boxes_a: np.ndarray, boxes_b: np.ndarray
@@ -99,6 +108,7 @@ def evaluate_v2x_radar_v(
     pred_records: List[Dict[str, Any]],
     protocol: str = "v2x_benchmark",
     score_thr: float = 0.0,
+    eval_range: Sequence[float] = None,
 ) -> Dict[str, Any]:
     """Evaluate 3D and BEV AP on V2X-Radar-V frames.
 
@@ -118,7 +128,7 @@ def evaluate_v2x_radar_v(
         map_name = lambda n: V2X_CLASS_TO_BENCHMARK.get(n, None)
     elif protocol == "tj4d_compat":
         thresholds_map = TJ4D_COMPAT_THRESHOLDS
-        map_name = lambda n: n if n in TJ4D_COMPAT_THRESHOLDS else None
+        map_name = lambda n: TJ4D_CLASS_TO_COMPAT.get(n, None)
     else:
         raise ValueError(f"Unsupported evaluation protocol: {protocol}")
 
@@ -126,9 +136,20 @@ def evaluate_v2x_radar_v(
         f"Mismatch between GT ({len(gt_records)}) and pred ({len(pred_records)}) counts."
     )
 
+    def _in_range(box: np.ndarray) -> bool:
+        if eval_range is None:
+            return True
+        x_min, y_min, z_min, x_max, y_max, z_max = eval_range
+        return (
+            x_min <= float(box[0]) <= x_max
+            and y_min <= float(box[1]) <= y_max
+            and z_min <= float(box[2]) <= z_max
+        )
+
     metrics: Dict[str, Any] = {
         "protocol": protocol,
         "num_frames": len(gt_records),
+        "eval_range": list(eval_range) if eval_range is not None else None,
         "classes": {},
     }
 
@@ -141,9 +162,13 @@ def evaluate_v2x_radar_v(
         all_preds: List[Tuple[float, int, np.ndarray]] = []
 
         for f_idx, (gt_rec, pred_rec) in enumerate(zip(gt_records, pred_records)):
-            gt_mask = [i for i, n in enumerate(gt_rec["names"]) if map_name(str(n)) == cls_name]
+            raw_gt_boxes = np.asarray(gt_rec["boxes_3d"], dtype=np.float32)
+            gt_mask = [
+                i for i, n in enumerate(gt_rec["names"])
+                if map_name(str(n)) == cls_name and _in_range(raw_gt_boxes[i])
+            ]
             gt_boxes = (
-                np.asarray(gt_rec["boxes_3d"], dtype=np.float32)[gt_mask]
+                raw_gt_boxes[gt_mask]
                 if gt_mask
                 else np.zeros((0, 7), dtype=np.float32)
             )
@@ -153,7 +178,11 @@ def evaluate_v2x_radar_v(
             p_boxes = np.asarray(pred_rec["boxes_3d"], dtype=np.float32)
             p_scores = np.asarray(pred_rec["scores_3d"], dtype=np.float32)
             for i, n in enumerate(pred_rec["names"]):
-                if map_name(str(n)) == cls_name and float(p_scores[i]) >= score_thr:
+                if (
+                    map_name(str(n)) == cls_name
+                    and float(p_scores[i]) >= score_thr
+                    and _in_range(p_boxes[i])
+                ):
                     all_preds.append((float(p_scores[i]), f_idx, p_boxes[i]))
 
         all_preds.sort(key=lambda x: x[0], reverse=True)

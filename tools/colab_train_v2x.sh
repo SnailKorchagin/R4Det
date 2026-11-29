@@ -9,7 +9,8 @@ ENV_DIR="${COLAB_ENV_DIR:-/content/r4det_env}"
 WORK_DIR="${WORK_DIR:-/content/drive/MyDrive/R4Det_V2X/stage4_full_single_frame}"
 INIT_CKPT="${INIT_CKPT:-checkpoints/final_tj4d.pth}"
 MAX_EPOCHS="${MAX_EPOCHS:-12}"
-LR="${LR:-2e-4}"
+LR="${LR:-1.5e-4}"
+WARMUP_ITERS="${WARMUP_ITERS:-400}"
 SEED="${SEED:-42}"
 LOG_INTERVAL="${LOG_INTERVAL:-50}"
 SAVE_STEP_INTERVAL="${SAVE_STEP_INTERVAL:-250}"
@@ -50,13 +51,19 @@ if [[ -n "${FREEZE_MODULES:-}" ]]; then
   FREEZE_ARGS=(--freeze-modules "${_mods[@]}")
 fi
 
+RESET_ARGS=()
+if [[ -n "${RESET_KEYS:-}" ]]; then
+  read -r -a _rkeys <<< "${RESET_KEYS}"
+  RESET_ARGS=(--reset-keys "${_rkeys[@]}")
+fi
+
 mkdir -p "${WORK_DIR}"
 if [[ -f "${WORK_DIR}/latest.pth" ]]; then
   echo "[Colab Train] Resuming from ${WORK_DIR}/latest.pth"
   CKPT_ARGS=(--resume-from "${WORK_DIR}/latest.pth")
 elif [[ -f "${INIT_CKPT}" ]]; then
   echo "[Colab Train] Warm-starting from ${INIT_CKPT}"
-  CKPT_ARGS=(--load-from "${INIT_CKPT}")
+  CKPT_ARGS=(--load-from "${INIT_CKPT}" "${RESET_ARGS[@]}")
 else
   echo "[Colab Train] Starting from scratch (no INIT_CKPT found at ${INIT_CKPT})"
   CKPT_ARGS=()
@@ -73,6 +80,7 @@ echo "[Colab Train] GPU=${GPU_NAME} (${GPU_MEM_MIB} MiB) | batch=${BATCH_SIZE} x
   --grad-accum-steps "${GRAD_ACCUM}" \
   --workers-per-gpu 2 \
   --lr "${LR}" \
+  --warmup-iters "${WARMUP_ITERS}" \
   --filter-empty-gt \
   --amp --amp-dtype fp16 \
   --seed "${SEED}" \
