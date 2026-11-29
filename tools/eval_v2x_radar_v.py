@@ -277,6 +277,16 @@ def main() -> None:
     ckpt = torch.load(args.checkpoint, map_location="cpu")
     state_dict = ckpt.get("state_dict", ckpt)
     incomp = model.load_state_dict(state_dict, strict=False)
+    head = getattr(model, "pts_bbox_head", None)
+    if head is not None and getattr(head, "use_iou_branch", False):
+        missing_iou = [k for k in incomp.missing_keys if "conv_iou" in k]
+        if missing_iou:
+            print(
+                f"[Eval Warning] Checkpoint lacks {missing_iou}; disabling use_iou_branch "
+                "so randomly initialized conv_iou weights cannot distort box ranking.",
+                flush=True,
+            )
+            head.use_iou_branch = False
     model.CLASSES = ckpt.get("meta", {}).get("CLASSES", dataset.CLASSES)
     model_dp = MMDataParallel(model.cuda().eval(), device_ids=[0])
 

@@ -47,7 +47,7 @@ def main() -> None:
     cfg = Config.fromfile("configs/r4det/V2X-Radar-V-R4Det_single_frame.py")
     cfg.model.pretrained = None
 
-    print("=== [1/7] Anchor [dx, dy, dz] & target encoding sanity ===")
+    print("=== [1/10] Anchor [dx, dy, dz] & target encoding sanity ===")
     head_cfg = cfg.model.pts_bbox_head
     model = build_model(cfg.model, train_cfg=cfg.get("train_cfg"), test_cfg=cfg.get("test_cfg"))
     model.init_weights()
@@ -64,7 +64,7 @@ def main() -> None:
     assert abs(enc[3]) < 0.05 and abs(enc[4]) < 0.05 and abs(enc[6]) < 0.1, f"Unexpected large encode deltas: {enc}"
     print(f"  PASS: rot0_IoU={iou_r0:.4f} > rot1_IoU={iou_r1:.4f}, deltas(wt,lt,rt)=({enc[3]:.4f}, {enc[4]:.4f}, {enc[6]:.4f})")
 
-    print("=== [2/7] Direction classifier 180-deg round-trip ===")
+    print("=== [2/10] Direction classifier 180-deg round-trip ===")
     dir_offset = float(head.dir_offset)
     dir_limit_offset = float(head.dir_limit_offset)
     test_yaws = [-2.9, -1.5, -0.05, 0.05, 1.5, 2.9]
@@ -78,7 +78,7 @@ def main() -> None:
         assert err < 1e-4, f"Yaw round-trip failed for gt={y}: decoded={decoded}, err={err}"
     print(f"  PASS: all {len(test_yaws)} test yaws round-trip with err < 1e-4 (dir_limit_offset={dir_limit_offset})")
 
-    print("=== [3/7] 16:9 image (384x640) & depth (48x80) check ===")
+    print("=== [3/10] 16:9 image (384x640) & depth (48x80) check ===")
     ds_train = build_dataset(cfg.data.train)
     ds_val = build_dataset(cfg.data.val)
     sample_tr = ds_train[0]
@@ -94,7 +94,7 @@ def main() -> None:
     assert tuple(my_depth.shape[-2:]) == (48, 80), f"Bad my_gt_depth shape: {my_depth.shape}"
     print(f"  PASS: train/val img_shape={meta_tr['img_shape']}, my_gt_depth={tuple(my_depth.shape)}")
 
-    print("=== [4/7] GPU forward+backward loss keys & gradient coverage ===")
+    print("=== [4/10] GPU forward+backward loss keys & gradient coverage ===")
     model_dp = MMDataParallel(model.cuda().train(), device_ids=[0])
     # Match train_v2x_radar_v.py BN eval behavior for batch_size=1
     for m in model_dp.module.modules():
@@ -172,7 +172,7 @@ def main() -> None:
         f"range_seg={log_vars['range_loss_seg']:.4f}, all branch grads > 0"
     )
 
-    print("=== [5/7] _build_bev_instance_map BEV flip alignment ===")
+    print("=== [5/10] _build_bev_instance_map BEV flip, rotation & unrelated-RoI invariance ===")
     meta_a = {
         "lidar2cam": meta_va["lidar2cam"].copy(),
         "cam2img": meta_va["cam2img"].copy(),
@@ -193,9 +193,84 @@ def main() -> None:
     yb = float(torch.where(s_b[0, 0] > 0)[1].float().mean().item())
     w_bev = model_dp.module.bev_w_
     assert abs((ya + yb) - (w_bev - 1)) < 2.0, f"Flip mirror mismatch: ya={ya:.1f}, yb={yb:.1f}, sum={ya+yb:.1f} vs {w_bev-1}"
-    print(f"  PASS: unflipped y_mean={ya:.1f}, flipped y_mean={yb:.1f}, sum={ya+yb:.1f} (expected ~{w_bev-1})")
+    # Unrelated RoI invariance: logit=0.25 alone vs paired with logit=1.25 must give identical BEV map
+    m_low = torch.full((1, 14, 14), 0.25, device="cuda")
+    m_pair = torch.cat([m_low, torch.full((1, 14, 14), 1.25, device="cuda")], dim=0)
+    r_pair = torch.cat([dummy_roi, torch.tensor([[0.0, 300.0, 150.0, 400.0, 250.0]], device="cuda")], dim=0)
+    s_alone = model_dp.module._build_bev_instance_map([meta_a], dummy_depth, [DummySamplingResult(1)], m_low, dummy_roi, dummy_img, 1)
+    s_paired = model_dp.module._build_bev_instance_map([meta_a], dummy_depth, [DummySamplingResult(2)], m_pair, r_pair, dummy_img, 2)
+    assert torch.allclose(s_alone[0, 0], s_paired[0, 0]), "IFGD RoI 0 changed when unrelated RoI 1 was added!"
+    print(f"  PASS: flip mirror sum={ya+yb:.1f} (~{w_bev-1}), unrelated-RoI invariance exact ({int((s_alone[0,0]>0).sum())} cells)")
 
-    print("=== [6/7] simple_test inference + IoUness rectification sanity ===")
+    print("=== [6/10] BEVAug3D unified rotation + scale + trans + flip alignment ===")
+    from mmdet3d.core.points import LiDARPoints
+    from mmdet3d.core.bbox import LiDARInstance3DBoxes
+    from mmdet3d.datasets.pipelines.BEVAug3D import GlobalRotScaleTransFlipAll
+    bda_aug = GlobalRotScaleTransFlipAll(
+        bda_aug_conf=dict(
+            rot_range=(0.2, 0.2),
+            scale_ratio_range=(1.03, 1.03),
+            translation_std=(0.5, 0.5, 0.0),
+            flip_dx_ratio=0.0,
+            flip_dy_ratio=1.0,
+        ),
+        is_train=True,
+    )
+    b0 = LiDARInstance3DBoxes(torch.tensor([[20.0, 5.0, -2.0, 4.2, 1.8, 1.6, 0.3]]))
+    c0 = b0.corners[0]
+    p0 = LiDARPoints(torch.cat([c0, torch.zeros((8, 2))], dim=1), points_dim=5)
+    aug_res = bda_aug({"points": p0.clone(), "gt_bboxes_3d": b0.clone()})
+    pts_aug = aug_res["points"].tensor[:, :3]
+    cor_aug = aug_res["gt_bboxes_3d"].corners[0]
+    mat_aug = torch.from_numpy(aug_res["lidar_aug_matrix"]).float()
+    c0_hom = torch.cat([c0, torch.ones((8, 1))], dim=1)
+    cor_mat = (mat_aug @ c0_hom.T).T[:, :3]
+    # After flip, corner vertex indices permute; check exact center match + Hausdorff corner set match!
+    err_center = float((pts_aug.mean(dim=0) - cor_aug.mean(dim=0)).abs().max().item())
+    err_pb = float(torch.cdist(pts_aug, cor_aug).min(dim=1).values.max().item())
+    err_pm = float((pts_aug - cor_mat).abs().max().item())
+    assert err_center < 1e-4 and err_pb < 1e-4 and err_pm < 1e-4, (
+        f"BEVAug3D mismatch: err_center={err_center}, err_pb={err_pb}, err_pm={err_pm}"
+    )
+    print(f"  PASS: full R+T+S+F alignment max err: center={err_center:.2e}m, corners={err_pb:.2e}m, bda_mat={err_pm:.2e}m")
+
+    print("=== [7/10] ImageAug3D2 crop preserves 3D GT boxes ===")
+    from mmdet3d.datasets.pipelines.ImageAug3D2 import ImageAug3D2
+    ida_aug = ImageAug3D2(cfg.ida_aug_conf, is_train=True)
+    # 2D box completely outside crop (x in [0, 20] cropped out by crop_w=100), 3D box must survive!
+    fake_res = {
+        "gt_bboxes": np.array([[0.0, 100.0, 20.0, 200.0], [800.0, 400.0, 1000.0, 600.0]], dtype=np.float32),
+        "gt_labels": np.array([0, 2], dtype=np.int64),
+        "gt_bboxes_3d": LiDARInstance3DBoxes(torch.tensor([
+            [15.0, 12.0, -2.0, 0.7, 0.7, 1.7, 0.0],
+            [25.0, 0.0, -2.1, 4.2, 1.8, 1.6, 0.0],
+        ])),
+        "gt_labels_3d": np.array([0, 2], dtype=np.int64),
+    }
+    ida_out = ida_aug.gt_bboxes_transform(fake_res, img=None, resize=0.4, resize_dims=(768, 432), crop=(100, 0, 740, 384), flip=False, rotate=0.0)
+    assert len(ida_out["gt_bboxes"]) == 1 and len(ida_out["gt_bboxes_3d"]) == 2 and len(ida_out["gt_labels_3d"]) == 2, (
+        f"ImageAug3D2 deleted 3D GT: 2d={len(ida_out['gt_bboxes'])}, 3d={len(ida_out['gt_bboxes_3d'])}"
+    )
+    print("  PASS: 2D cropped to 1 box while all 2 3D GT boxes/labels preserved")
+
+    print("=== [8/10] Interleaved Anchor3DHead forward IoU isolation ===")
+    head_gpu = model_dp.module.pts_bbox_head
+    head_gpu.zero_grad()
+    fa = torch.randn((1, 256, 248, 216), device="cuda", requires_grad=True)
+    fb = torch.randn((1, 256, 248, 216), device="cuda", requires_grad=True)
+    outs_a = head_gpu([fa])
+    outs_b = head_gpu([fb])
+    # Compute IoU loss for A; gradient must NOT leak to fb!
+    gt_b_syn = [LiDARInstance3DBoxes(torch.tensor([[20.0, 0.0, -2.098, 4.23, 1.80, 1.60, 0.0]], device="cuda"))]
+    gt_l_syn = [torch.tensor([2], device="cuda", dtype=torch.long)]
+    loss_a = head_gpu.loss(*outs_a, gt_b_syn, gt_l_syn, [meta_va])
+    loss_a["loss_iou"][0].backward()
+    assert fa.grad is not None and float(fa.grad.abs().sum().item()) > 0.0, "fa should receive IoU grad"
+    assert fb.grad is None, "Interleaved forward B leaked IoU grad from loss(A)!"
+    head_gpu._iou_preds_cache.clear()
+    print("  PASS: interleaved A->B->loss(A) sends IoU grad strictly to A (fb.grad is None)")
+
+    print("=== [9/10] simple_test inference + IoUness rectification sanity ===")
     model_dp.eval()
     loader_va = build_dataloader(ds_val, samples_per_gpu=1, workers_per_gpu=0, dist=False, shuffle=False)
     batch_va = next(iter(loader_va))
@@ -204,7 +279,7 @@ def main() -> None:
     assert "pts_bbox" in out[0] and model_dp.module.visualize_on_test is False
     print(f"  PASS: simple_test returned {len(out[0]['pts_bbox']['scores_3d'])} boxes (visualize_on_test=False)")
 
-    print("=== [7/7] Evaluator tj4d_compat Bus->Truck & eval_range check ===")
+    print("=== [10/10] Evaluator tj4d_compat Bus->Truck, eval_range & frame_id check ===")
     gt_syn = [{
         "frame_id": "000001",
         "boxes_3d": np.array([[20.0, 0.0, -2.0, 11.0, 2.7, 3.1, 0.0], [90.0, 0.0, -2.0, 4.2, 1.8, 1.6, 0.0]], dtype=np.float32),
@@ -220,9 +295,14 @@ def main() -> None:
     m_rng = evaluate_v2x_radar_v(gt_syn, pr_syn, protocol="tj4d_compat", eval_range=cfg.point_cloud_range)
     assert m_all["classes"]["Truck"]["ap_3d_r40"]["iou_0.5"] == 100.0, f"Bus->Truck failed: {m_all}"
     assert m_all["classes"]["Car"]["num_gt"] == 1 and m_rng["classes"]["Car"]["num_gt"] == 0, "eval_range filter failed"
-    print("  PASS: Bus->Truck AP=100.0 and out-of-range Car GT filtered cleanly")
+    try:
+        evaluate_v2x_radar_v(gt_syn, [{**pr_syn[0], "frame_id": "999999"}], protocol="tj4d_compat")
+        raise AssertionError("Should have raised on frame_id mismatch!")
+    except AssertionError as e:
+        assert "Frame ID mismatch" in str(e)
+    print("  PASS: Bus->Truck AP=100.0, BEV eval_range filter, and frame_id mismatch assertion all passed")
 
-    print("\nALL 7 PREFLIGHT CHECKS PASSED!")
+    print("\nALL 10 PREFLIGHT CHECKS PASSED!")
 
 
 if __name__ == "__main__":

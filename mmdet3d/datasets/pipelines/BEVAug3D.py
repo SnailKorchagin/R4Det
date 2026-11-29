@@ -77,9 +77,10 @@ class GlobalRotScaleTransFlipAll:
         angle = np.random.uniform(*self.rot_range)
         #angle = 5
         if 'points' in results:
-            results['points'].rotate(np.array(-angle)) # NOTE: angle or -angle?
+            results['points'].rotate(np.array(-angle))
         if "gt_bboxes_3d" in results:
-            results["gt_bboxes_3d"].rotate(np.array(angle))
+            # mmdet3d 1.0.0rc4: LiDARPoints.rotate and LiDARInstance3DBoxes.rotate share the same sign
+            results["gt_bboxes_3d"].rotate(np.array(-angle))
 
 
         results['pcd_rotation_angle'] = angle

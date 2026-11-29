@@ -260,11 +260,7 @@ class ImageAug3D2():
         cam_aware.append(torch.tensor(focal_length, dtype=torch.float32))
         cam_aware.append(torch.tensor(baseline, dtype=torch.float32))
         data['cam_aware'] = cam_aware
-        old_h, old_w = data['ori_shape'][:2]
-        new_h, new_w = data['img'].shape[:2]
-        w_scale = new_w / old_w
-        h_scale = new_h / old_h
-        scale_factor = np.array([w_scale, h_scale, w_scale, h_scale], dtype=np.float32)
+        scale_factor = np.array([resize, resize, resize, resize], dtype=np.float32)
         data['scale_factor'] = scale_factor
 
         return data
@@ -279,8 +275,7 @@ class ImageAug3D2():
             valid_inds = bboxes.is_inside(self.final_dim).numpy()
             results['gt_bboxes'] = bboxes[valid_inds]
             results['gt_labels'] = results['gt_labels'][valid_inds]
-            results['gt_bboxes_3d'] = results['gt_bboxes_3d'][valid_inds]
-            results['gt_labels_3d'] = results['gt_labels_3d'][valid_inds]
+            # Keep 3D GT boxes/labels intact for radar/BEV supervision (filtered by ObjectRangeFilter).
             if 'centers_2d' in results: results['centers_2d'] = results['centers_2d'][valid_inds]
             if 'depths' in results: results['depths'] = results['depths'][valid_inds]
         if flip: 

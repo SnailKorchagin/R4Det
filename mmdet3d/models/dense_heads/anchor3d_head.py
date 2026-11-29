@@ -109,7 +109,7 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
         self.use_iou_branch = bool(use_iou_branch)
         self.iou_rectify_alpha = float(iou_rectify_alpha)
         self.loss_iou_weight = float(loss_iou_weight)
-        self._last_iou_preds = None
+        self._iou_preds_cache = {}
         self.fp16_enabled = False
 
         self._init_layers()
@@ -190,9 +190,12 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
         cls_scores, bbox_preds, dir_cls_preds = multi_apply(
             self.forward_single, feats)
         if self.use_iou_branch:
-            self._last_iou_preds = [self.conv_iou(f) for f in feats]
-        else:
-            self._last_iou_preds = None
+            iou_preds = [self.conv_iou(f) for f in feats]
+            self._iou_preds_cache[id(cls_scores[0])] = iou_preds
+            if len(self._iou_preds_cache) > 4:
+                oldest = next(iter(self._iou_preds_cache))
+                if oldest != id(cls_scores[0]):
+                    self._iou_preds_cache.pop(oldest, None)
         return cls_scores, bbox_preds, dir_cls_preds
 
     def get_anchors(self, featmap_sizes, input_metas, device='cuda'):
@@ -408,9 +411,10 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
         loss_dict = dict(
             loss_cls=losses_cls, loss_bbox=losses_bbox, loss_dir=losses_dir)
 
-        if self.use_iou_branch and self._last_iou_preds is not None:
+        iou_preds_lvl = self._iou_preds_cache.pop(id(cls_scores[0]), None)
+        if self.use_iou_branch and iou_preds_lvl is not None:
             losses_iou = []
-            for lvl_idx, iou_pred in enumerate(self._last_iou_preds):
+            for lvl_idx, iou_pred in enumerate(iou_preds_lvl):
                 iou_pred_flat = iou_pred.permute(0, 2, 3, 1).reshape(-1).float()
                 labels_flat = labels_list[lvl_idx].reshape(-1)
                 pos_inds = ((labels_flat >= 0) &
@@ -495,6 +499,7 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
         mlvl_anchors = [
             anchor.reshape(-1, self.box_code_size) for anchor in mlvl_anchors
         ]
+        cached_iou_preds = self._iou_preds_cache.pop(id(cls_scores[0]), None)
         result_list = []
         for img_id in range(len(input_metas)):
             cls_score_list = [
@@ -507,9 +512,9 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
                 dir_cls_preds[i][img_id].detach() for i in range(num_levels)
             ]
             iou_pred_list = (
-                [self._last_iou_preds[i][img_id].detach()
+                [cached_iou_preds[i][img_id].detach()
                  for i in range(num_levels)]
-                if (self.use_iou_branch and self._last_iou_preds is not None)
+                if (self.use_iou_branch and cached_iou_preds is not None)
                 else None)
             input_meta = input_metas[img_id]
             proposals = self.get_bboxes_single(cls_score_list, bbox_pred_list,

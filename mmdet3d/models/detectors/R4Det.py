@@ -390,10 +390,8 @@ class R4Det(MVXFasterRCNN):
                 mask_in_roi = F.interpolate(mask_template.unsqueeze(0).unsqueeze(0).float(),
                                             size=(roi_h.item(), roi_w.item()),
                                             mode='bilinear', align_corners=False).squeeze(0).squeeze(0)
-                if pred_masks.max() > 1.0:
-                    binary_mask_in_roi = mask_in_roi.sigmoid() > 0.5
-                else:
-                    binary_mask_in_roi = mask_in_roi > 0.5
+                # pred_masks are always logits from FCNMaskHead; avoid batch-dependent max() heuristic.
+                binary_mask_in_roi = mask_in_roi.sigmoid() > 0.5
                 coords = torch.where(binary_mask_in_roi)
                 if coords[0].numel() == 0:
                     continue
@@ -423,16 +421,24 @@ class R4Det(MVXFasterRCNN):
                                                                                                                      num_samples_per_ray).reshape(
                     -1), pixels_y.unsqueeze(1).expand(-1, num_samples_per_ray).reshape(-1)
 
-                points_cam_z = all_depth_samples
-                points_cam_x = (all_pixels_x.float() - intrins[0, 2]) * points_cam_z / intrins[0, 0]
-                points_cam_y = (all_pixels_y.float() - intrins[1, 2]) * points_cam_z / intrins[1, 1]
-                points_cam_hom = torch.stack([points_cam_x, points_cam_y, points_cam_z, torch.ones_like(points_cam_z)],
-                                             dim=0)
+                # Full inverse of augmented intrinsics preserves off-diagonal terms from image rotation.
+                intrins_inv = torch.linalg.inv(intrins.float())
+                pix_hom = torch.stack(
+                    [all_pixels_x.float(), all_pixels_y.float(), torch.ones_like(all_depth_samples.float())],
+                    dim=0,
+                )
+                points_cam_3d = (intrins_inv @ pix_hom) * all_depth_samples.float().unsqueeze(0)
+                points_cam_hom = torch.cat(
+                    [points_cam_3d, torch.ones((1, points_cam_3d.shape[1]), device=device, dtype=torch.float32)],
+                    dim=0,
+                )
                 lidar_points = (cam2lidar @ points_cam_hom)[:3, :].T
-                bev_x, bev_y = ((lidar_points[:, 0] - self.point_cloud_range[0]) / self.voxel_size[0]).long(), (
-                        (lidar_points[:, 1] - self.point_cloud_range[1]) / self.voxel_size[1]).long()
+                bev_x_f = (lidar_points[:, 0] - self.point_cloud_range[0]) / self.voxel_size[0]
+                bev_y_f = (lidar_points[:, 1] - self.point_cloud_range[1]) / self.voxel_size[1]
 
-                valid_mask = (bev_x >= 0) & (bev_x < self.bev_h_) & (bev_y >= 0) & (bev_y < self.bev_w_)
+                valid_mask = (bev_x_f >= 0) & (bev_x_f < self.bev_h_) & (bev_y_f >= 0) & (bev_y_f < self.bev_w_)
+                bev_x = bev_x_f.long()
+                bev_y = bev_y_f.long()
 
                 if valid_mask.any():
                     valid_bev_x, valid_bev_y = bev_x[valid_mask], bev_y[valid_mask]

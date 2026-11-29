@@ -135,16 +135,17 @@ def evaluate_v2x_radar_v(
     assert len(gt_records) == len(pred_records), (
         f"Mismatch between GT ({len(gt_records)}) and pred ({len(pred_records)}) counts."
     )
+    for f_idx, (gt_rec, pred_rec) in enumerate(zip(gt_records, pred_records)):
+        assert str(gt_rec["frame_id"]) == str(pred_rec["frame_id"]), (
+            f"Frame ID mismatch at index {f_idx}: GT={gt_rec['frame_id']} vs Pred={pred_rec['frame_id']}"
+        )
 
     def _in_range(box: np.ndarray) -> bool:
         if eval_range is None:
             return True
-        x_min, y_min, z_min, x_max, y_max, z_max = eval_range
-        return (
-            x_min <= float(box[0]) <= x_max
-            and y_min <= float(box[1]) <= y_max
-            and z_min <= float(box[2]) <= z_max
-        )
+        # Filter on 2D BEV (x, y) to match BEV grid coverage [x_min, x_max] x [y_min, y_max].
+        x_min, y_min, _z_min, x_max, y_max, _z_max = eval_range
+        return x_min <= float(box[0]) <= x_max and y_min <= float(box[1]) <= y_max
 
     metrics: Dict[str, Any] = {
         "protocol": protocol,
