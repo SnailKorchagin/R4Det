@@ -429,11 +429,32 @@ def main() -> None:
     any_nan_loss = False
     t_start = time.perf_counter()
     last_save_time = t_start
+    head_cfg = cfg.model.get("pts_bbox_head", {})
     ckpt_meta = {
         "CLASSES": list(dataset.CLASSES),
         "config": args.config,
         "seed": args.seed,
+        "samples_per_gpu": samples_per_gpu,
+        "grad_accum_steps": grad_accum,
+        "anchor_sizes": head_cfg.get("anchor_generator", {}).get("sizes"),
+        "final_dim": list(cfg.get("ida_aug_conf", {}).get("final_dim", [])),
+        "use_iou_branch": bool(head_cfg.get("use_iou_branch", False)),
     }
+
+    def _build_epoch_batches(ep_idx: int) -> List[List[int]]:
+        n = len(dataset)
+        if args.no_aug:
+            indices = list(range(n))
+        else:
+            rng = np.random.RandomState(int(args.seed) + int(ep_idx))
+            indices = rng.permutation(n).tolist()
+        drop_last = n >= samples_per_gpu
+        batches = [
+            indices[i : i + samples_per_gpu]
+            for i in range(0, n, samples_per_gpu)
+            if (not drop_last) or (i + samples_per_gpu <= n)
+        ]
+        return batches
 
     model_dp.train()
     if samples_per_gpu == 1:
@@ -449,9 +470,9 @@ def main() -> None:
         ep_t0 = time.perf_counter()
         optimizer.zero_grad(set_to_none=True)
 
+        all_batches = _build_epoch_batches(epoch)
         skip_steps = resume_step_in_epoch if (epoch == start_epoch and resume_step_in_epoch > 0) else 0
         if skip_steps > 0:
-            all_batches = list(loader.batch_sampler)
             remaining_batches = all_batches[skip_steps:]
             print(
                 f"[Resume] Fast-forwarding Epoch {epoch + 1}/{max_epochs}: "
@@ -459,17 +480,18 @@ def main() -> None:
                 f"({len(remaining_batches)} remaining)",
                 flush=True,
             )
-            epoch_loader = torch.utils.data.DataLoader(
-                dataset,
-                batch_sampler=remaining_batches,
-                num_workers=loader.num_workers,
-                collate_fn=loader.collate_fn,
-                pin_memory=loader.pin_memory,
-                worker_init_fn=loader.worker_init_fn,
-            )
             resume_step_in_epoch = 0
         else:
-            epoch_loader = loader
+            remaining_batches = all_batches
+
+        epoch_loader = torch.utils.data.DataLoader(
+            dataset,
+            batch_sampler=remaining_batches,
+            num_workers=loader.num_workers,
+            collate_fn=loader.collate_fn,
+            pin_memory=loader.pin_memory,
+            worker_init_fn=loader.worker_init_fn,
+        )
 
         for offset, batch in enumerate(epoch_loader):
             step_idx = skip_steps + offset

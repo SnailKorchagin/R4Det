@@ -1257,6 +1257,22 @@ class R4Det(MVXFasterRCNN):
         return losses
 
 
+    def simple_test_pts(self, x, img_metas, rescale=False):
+        """Test function of point cloud branch with explicit IoUness passing."""
+        outs = self.pts_bbox_head(x)
+        iou_preds = (
+            self.pts_bbox_head.forward_iou(x)
+            if getattr(self.pts_bbox_head, 'use_iou_branch', False)
+            else None
+        )
+        bbox_list = self.pts_bbox_head.get_bboxes(
+            *outs, img_metas, rescale=rescale, iou_preds=iou_preds)
+        bbox_results = [
+            bbox3d2result(bboxes, scores, labels)
+            for bboxes, scores, labels in bbox_list
+        ]
+        return bbox_results, outs
+
     def forward_pts_train(self,
                           pts_feats,
                           gt_bboxes_3d,
@@ -1268,12 +1284,18 @@ class R4Det(MVXFasterRCNN):
 
 
         outs = self.pts_bbox_head(pts_feats)
+        iou_preds = (
+            self.pts_bbox_head.forward_iou(pts_feats)
+            if getattr(self.pts_bbox_head, 'use_iou_branch', False)
+            else None
+        )
 
         loss_inputs = outs + (gt_bboxes_3d, gt_labels_3d, img_metas)
         losses = self.pts_bbox_head.loss(
             *loss_inputs,
             gt_bboxes_ignore=gt_bboxes_ignore,
-            bev_semantic_mask=bev_semantic_mask
+            bev_semantic_mask=bev_semantic_mask,
+            iou_preds=iou_preds,
         )
 
         # losses = self.pts_bbox_head.loss(gt_bboxes_3d, gt_labels_3d, outs)

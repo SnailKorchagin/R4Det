@@ -77,11 +77,14 @@ class MRF3Net(nn.Module):
         mask_dc_loss_box = self.dice_loss(predit_mask.reshape(bs, -1), gt_mask_box.reshape(bs, -1))*self.loss_box
         range_loss_box = mask_ce_loss_box + mask_dc_loss_box
         # seg, fine but may lose some target or add some target
-        b = gt_mask_seg.reshape(bs, h * w).permute(1, 0).to(torch.float)
-        a = predit_mask.reshape(bs, h * w).permute(1, 0).to(torch.float)
-        mask_ce_loss_seg = self.ce_loss(a, b)*self.loss_seg
-        mask_dc_loss_seg = self.dice_loss(predit_mask.reshape(bs, -1), gt_mask_seg.reshape(bs, -1))*self.loss_seg
-        range_loss_seg = mask_ce_loss_seg + mask_dc_loss_seg
+        if self.loss_seg > 0.0:
+            b = gt_mask_seg.reshape(bs, h * w).permute(1, 0).to(torch.float)
+            a = predit_mask.reshape(bs, h * w).permute(1, 0).to(torch.float)
+            mask_ce_loss_seg = self.ce_loss(a, b) * self.loss_seg
+            mask_dc_loss_seg = self.dice_loss(predit_mask.reshape(bs, -1), gt_mask_seg.reshape(bs, -1)) * self.loss_seg
+            range_loss_seg = mask_ce_loss_seg + mask_dc_loss_seg
+        else:
+            range_loss_seg = predit_mask.new_zeros((), dtype=torch.float32)
         return dict(range_loss_box=range_loss_box, range_loss_seg=range_loss_seg)
     
 def autopad(k, p=None, d=1):  # kernel, padding, dilation

@@ -277,6 +277,22 @@ def main() -> None:
     ckpt = torch.load(args.checkpoint, map_location="cpu")
     state_dict = ckpt.get("state_dict", ckpt)
     incomp = model.load_state_dict(state_dict, strict=False)
+    ckpt_meta = ckpt.get("meta", {})
+    cfg_sizes = cfg.model.get("pts_bbox_head", {}).get("anchor_generator", {}).get("sizes")
+    ckpt_sizes = ckpt_meta.get("anchor_sizes")
+    if ckpt_sizes is not None and cfg_sizes is not None and ckpt_sizes != cfg_sizes:
+        print(
+            f"[Eval Warning] Checkpoint anchor_sizes={ckpt_sizes} != config anchor_sizes={cfg_sizes}; "
+            "evaluating with a mismatched config will distort box decoding.",
+            flush=True,
+        )
+    cfg_dim = list(cfg.get("ida_aug_conf", {}).get("final_dim_test", []))
+    ckpt_dim = ckpt_meta.get("final_dim")
+    if ckpt_dim is not None and cfg_dim and list(ckpt_dim) != cfg_dim:
+        print(
+            f"[Eval Warning] Checkpoint final_dim={ckpt_dim} != config final_dim_test={cfg_dim}.",
+            flush=True,
+        )
     head = getattr(model, "pts_bbox_head", None)
     if head is not None and getattr(head, "use_iou_branch", False):
         missing_iou = [k for k in incomp.missing_keys if "conv_iou" in k]
@@ -287,7 +303,7 @@ def main() -> None:
                 flush=True,
             )
             head.use_iou_branch = False
-    model.CLASSES = ckpt.get("meta", {}).get("CLASSES", dataset.CLASSES)
+    model.CLASSES = ckpt_meta.get("CLASSES", dataset.CLASSES)
     model_dp = MMDataParallel(model.cuda().eval(), device_ids=[0])
 
     gt_records: List[Dict[str, Any]] = []

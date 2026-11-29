@@ -253,22 +253,24 @@ def main() -> None:
     )
     print("  PASS: 2D cropped to 1 box while all 2 3D GT boxes/labels preserved")
 
-    print("=== [8/10] Interleaved Anchor3DHead forward IoU isolation ===")
+    print("=== [8/10] Explicit Anchor3DHead IoU passing & interleaved isolation (6 live forwards) ===")
     head_gpu = model_dp.module.pts_bbox_head
     head_gpu.zero_grad()
     fa = torch.randn((1, 256, 248, 216), device="cuda", requires_grad=True)
     fb = torch.randn((1, 256, 248, 216), device="cuda", requires_grad=True)
     outs_a = head_gpu([fa])
-    outs_b = head_gpu([fb])
-    # Compute IoU loss for A; gradient must NOT leak to fb!
+    iou_a = head_gpu.forward_iou([fa])
+    extra_outs = [(head_gpu([fb]), head_gpu.forward_iou([fb])) for _ in range(5)]
+    # Compute IoU loss for A after 5 subsequent forwards; must still compute loss_iou & not leak to fb!
     gt_b_syn = [LiDARInstance3DBoxes(torch.tensor([[20.0, 0.0, -2.098, 4.23, 1.80, 1.60, 0.0]], device="cuda"))]
     gt_l_syn = [torch.tensor([2], device="cuda", dtype=torch.long)]
-    loss_a = head_gpu.loss(*outs_a, gt_b_syn, gt_l_syn, [meta_va])
+    loss_a = head_gpu.loss(*outs_a, gt_b_syn, gt_l_syn, [meta_va], iou_preds=iou_a)
+    assert "loss_iou" in loss_a and float(loss_a["loss_iou"][0].item()) > 0.0, "loss_iou missing after 5 interleaved forwards!"
     loss_a["loss_iou"][0].backward()
     assert fa.grad is not None and float(fa.grad.abs().sum().item()) > 0.0, "fa should receive IoU grad"
     assert fb.grad is None, "Interleaved forward B leaked IoU grad from loss(A)!"
-    head_gpu._iou_preds_cache.clear()
-    print("  PASS: interleaved A->B->loss(A) sends IoU grad strictly to A (fb.grad is None)")
+    del extra_outs
+    print("  PASS: explicit iou_preds keeps loss_iou intact across 6 forwards and routes grad strictly to A")
 
     print("=== [9/10] simple_test inference + IoUness rectification sanity ===")
     model_dp.eval()
