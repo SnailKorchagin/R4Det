@@ -44,6 +44,9 @@ from mmcv.parallel import MMDataParallel
 from mmdet3d.core.evaluation.v2x_radar_v_eval import evaluate_v2x_radar_v
 from mmdet3d.datasets import build_dataloader, build_dataset
 from mmdet3d.datasets.v2x_radar_v_utils import (
+    normalize_frame_id,
+    read_split_file,
+    resolve_v2x_layout,
     parse_calib_file,
     project_points_to_image,
     read_radar_bin,
@@ -274,6 +277,13 @@ def main() -> None:
         cfg.data.test.ann_file = args.ann_file
 
     dataset = build_dataset(cfg.data.val)
+    if Path(cfg.data.val.ann_file).name == "v2x_radar_v_infos_val.pkl":
+        split_dir = resolve_v2x_layout(cfg.data.val.data_root)["imagesets_dir"]
+        official = read_split_file(split_dir / "val.txt")
+        actual = [normalize_frame_id(info["image"].get("frame_id") or info["image"]["image_idx"])
+                  for info in dataset.data_infos]
+        if len(actual) != len(set(actual)) or set(actual) != set(official) or len(actual) != len(official):
+            raise ValueError("Validation index does not cover each official val frame exactly once")
     loader = build_dataloader(
         dataset, samples_per_gpu=1, workers_per_gpu=0, dist=False, shuffle=False
     )

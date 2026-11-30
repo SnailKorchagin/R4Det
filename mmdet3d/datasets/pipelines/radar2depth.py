@@ -25,7 +25,7 @@ class CreateDepthFromRaDAR:
         img_metas['lidar2img'] = img_metas['lidar2img'] @ np.linalg.inv(img_metas['lidar_aug_matrix'])
         lidar2img = img_metas['lidar2img']
 
-        radar_depth = np.zeros((H, W))
+        radar_depth = np.full((H, W), np.inf)
         radar_point = results['points'].tensor.numpy()[:, :3]
 
         # Apply the lidar to image transformation
@@ -48,7 +48,9 @@ class CreateDepthFromRaDAR:
         x_indices = np.floor(img_pts[:, 0]).astype(int)
         y_indices = np.floor(img_pts[:, 1]).astype(int)
 
-        radar_depth[y_indices, x_indices] = depth_values
+        # Keep the nearest return when multiple points project to a pixel.
+        np.minimum.at(radar_depth, (y_indices, x_indices), depth_values)
+        radar_depth[np.isinf(radar_depth)] = 0.0
         results['radar_depth'] = radar_depth
 
         #exit(0)

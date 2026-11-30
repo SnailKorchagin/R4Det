@@ -132,13 +132,18 @@ def evaluate_v2x_radar_v(
     else:
         raise ValueError(f"Unsupported evaluation protocol: {protocol}")
 
-    assert len(gt_records) == len(pred_records), (
-        f"Mismatch between GT ({len(gt_records)}) and pred ({len(pred_records)}) counts."
-    )
-    for f_idx, (gt_rec, pred_rec) in enumerate(zip(gt_records, pred_records)):
-        assert str(gt_rec["frame_id"]) == str(pred_rec["frame_id"]), (
-            f"Frame ID mismatch at index {f_idx}: GT={gt_rec['frame_id']} vs Pred={pred_rec['frame_id']}"
-        )
+    from mmdet3d.datasets.v2x_radar_v_utils import normalize_frame_id
+
+    if len(gt_records) != len(pred_records):
+        raise ValueError(f"GT/prediction counts differ: {len(gt_records)} vs {len(pred_records)}")
+    seen = set()
+    for idx, (gt, pred) in enumerate(zip(gt_records, pred_records)):
+        frame_id = normalize_frame_id(gt["frame_id"])
+        if frame_id != normalize_frame_id(pred["frame_id"]):
+            raise ValueError(f"Frame ID mismatch at index {idx}: GT={frame_id}, pred={pred['frame_id']}")
+        if frame_id in seen:
+            raise ValueError(f"Duplicate frame ID {frame_id} at index {idx}")
+        seen.add(frame_id)
 
     def _in_range(box: np.ndarray) -> bool:
         if eval_range is None:
@@ -190,7 +195,22 @@ def evaluate_v2x_radar_v(
         cls_result["num_gt"] = total_gt
         cls_result["num_pred"] = len(all_preds)
 
-        for mode in ("bev", "3d"):
+        # Keep the global score order while batching overlaps within each frame.
+        prediction_indices = {}
+        for pred_idx, (_, frame_idx, _) in enumerate(all_preds):
+            if len(gt_by_frame[frame_idx]):
+                prediction_indices.setdefault(frame_idx, []).append(pred_idx)
+        best_indices = np.full((2, len(all_preds)), -1, dtype=np.intp)
+        best_overlaps = np.zeros((2, len(all_preds)), dtype=np.float32)
+        for frame_idx, indices in prediction_indices.items():
+            boxes = np.stack([all_preds[i][2] for i in indices])
+            overlaps = compute_bev_and_3d_iou_lidar(boxes, gt_by_frame[frame_idx])
+            for mode_idx, matrix in enumerate(overlaps):
+                best = matrix.argmax(axis=1)
+                best_indices[mode_idx, indices] = best
+                best_overlaps[mode_idx, indices] = matrix[np.arange(len(indices)), best]
+
+        for mode_idx, mode in enumerate(("bev", "3d")):
             cls_result[f"ap_{mode}_r40"] = {}
             for thr in iou_thrs:
                 if total_gt == 0 or len(all_preds) == 0:
@@ -201,16 +221,10 @@ def evaluate_v2x_radar_v(
                 tp = np.zeros((len(all_preds),), dtype=np.float32)
                 fp = np.zeros((len(all_preds),), dtype=np.float32)
 
-                for p_i, (_score, f_idx, p_box) in enumerate(all_preds):
-                    gts = gt_by_frame[f_idx]
-                    if gts.shape[0] == 0:
-                        fp[p_i] = 1.0
-                        continue
-                    bev_iou, iou_3d = compute_bev_and_3d_iou_lidar(p_box[None, :], gts)
-                    ious = bev_iou[0] if mode == "bev" else iou_3d[0]
-                    best_idx = int(np.argmax(ious))
-                    best_iou = float(ious[best_idx])
-                    if best_iou >= thr and not matched[f_idx][best_idx]:
+                for p_i, (_score, f_idx, _box) in enumerate(all_preds):
+                    best_idx = best_indices[mode_idx, p_i]
+                    best_iou = float(best_overlaps[mode_idx, p_i])
+                    if best_idx >= 0 and best_iou >= thr and not matched[f_idx][best_idx]:
                         tp[p_i] = 1.0
                         matched[f_idx][best_idx] = True
                     else:

@@ -64,11 +64,17 @@ class IGDRModule(nn.Module):
     def forward(self, RC_BEV, E_features, S_BEV):
         B, C_bev, W, H = RC_BEV.shape
         N_total, C_inst, _, _ = E_features.shape
+        if N_total == 0:
+            return RC_BEV
         E_pooled = E_features.mean(dim=[-1, -2])
         E_proj = self.project_layer(E_pooled.unsqueeze(-1).unsqueeze(-1)).squeeze(-1).squeeze(-1)
         S_BEV_permuted = S_BEV.permute(0, 1, 3, 2).contiguous()
-        T=0.01
-        A_prob = F.softmax(S_BEV_permuted / T, dim=1)
+        covered = S_BEV_permuted > 0
+        has_instance = covered.any(dim=1, keepdim=True)
+        logits = (S_BEV_permuted / 0.01).masked_fill(~covered, float('-inf'))
+        # Empty cells must stay finite through softmax and contribute no features.
+        logits = logits.masked_fill(~has_instance, 0)
+        A_prob = F.softmax(logits, dim=1).masked_fill(~covered, 0)
         A_flat = A_prob.view(B, N_total, -1).permute(0, 2, 1)
         E_proj_batch = E_proj.unsqueeze(0).expand(B, -1, -1)
         E_BEV_flat = torch.bmm(A_flat, E_proj_batch)
@@ -77,7 +83,7 @@ class IGDRModule(nn.Module):
         beta_BEV = self.conv_beta(E_BEV)
         F_fixed = RC_BEV * gamma_BEV + beta_BEV
         G_bg_logits = S_BEV_permuted.sum(dim=1, keepdim=True)  # (B, 1, W, H)
-        G_bg = torch.sigmoid(self.gate_conv(G_bg_logits))  # (B, 1, W, H)
+        G_bg = torch.sigmoid(self.gate_conv(G_bg_logits)) * has_instance  # (B, 1, W, H)
         F_Final = (1.0 - G_bg) * RC_BEV + G_bg * F_fixed
         return F_Final
 
@@ -903,33 +909,22 @@ class R4Det(MVXFasterRCNN):
         img = img[1, ...]
         prev_img_metas = [meta[0] for meta in img_metas]
         img_metas = [meta[1] for meta in img_metas]
-        prev_gt_bboxes_3d = [gt[0] for gt in gt_bboxes_3d]
-        gt_bboxes_3d = [gt[1] for gt in gt_bboxes_3d]
-        prev_gt_labels_3d = [gt[0] for gt in gt_labels_3d]
-        gt_labels_3d = [gt[1] for gt in gt_labels_3d]
-        prev_gt_labels = [gt[0] for gt in gt_labels] if gt_labels is not None else None
-        prev_gt_bboxes = [gt[0] for gt in gt_bboxes] if gt_bboxes is not None else None
-        gt_labels = [gt[1] for gt in gt_labels] if gt_labels is not None else None
-        gt_bboxes = [gt[1] for gt in gt_bboxes] if gt_bboxes is not None else None
-        #gt_masks = [gt[1] for gt in gt_masks] if gt_masks is not None else None
+        # Ground truth is optional and used only for diagnostic drawings.
+        draw_gt = (self.visualize_on_test and gt_bboxes_3d is not None
+                   and gt_labels_3d is not None)
+        if draw_gt:
+            for frame_index, metas in enumerate((prev_img_metas, img_metas)):
+                for meta, boxes, labels in zip(metas, gt_bboxes_3d, gt_labels_3d):
+                    meta['gt_bboxes_3d'] = boxes[frame_index].to(img.device)
+                    meta['gt_labels_3d'] = labels[frame_index].to(img.device)
+            gt_bboxes_3d = [meta['gt_bboxes_3d'] for meta in img_metas]
+            gt_labels_3d = [meta['gt_labels_3d'] for meta in img_metas]
         is_valid_mask = torch.tensor([meta['is_prev_frame_valid'] for meta in prev_img_metas], device=img.device)
         prev_bev_feats = None
-        for i in range(len(prev_img_metas)):
-            prev_img_metas[i]['gt_labels'] = prev_gt_labels[i]
-            prev_img_metas[i]['gt_bboxes'] = HorizontalBoxes(prev_gt_bboxes[i], in_mode='xyxy')
-            prev_img_metas[i]['gt_bboxes_3d'] = prev_gt_bboxes_3d[i].to(gt_labels_3d[i].device)
-            prev_img_metas[i]['gt_labels_3d'] = prev_gt_labels_3d[i]
         if is_valid_mask.any():
             with torch.no_grad():
                 raw_prev_bev_feats = self.extract_feat(prev_points, prev_img, prev_img_metas, prev_bev_feats=None,is_valid_mask=is_valid_mask,feat_or_dict=0)
                 prev_bev_feats = raw_prev_bev_feats * is_valid_mask[:, None, None, None]
-        if gt_bboxes_3d is not None:
-            for i in range(len(img_metas)):
-                img_metas[i]['gt_labels'] = gt_labels[i]
-                img_metas[i]['gt_bboxes'] = HorizontalBoxes(gt_bboxes[i], in_mode='xyxy')
-                img_metas[i]['gt_bboxes_3d'] = gt_bboxes_3d[i].to(gt_labels_3d[i].device)
-                img_metas[i]['gt_labels_3d'] = gt_labels_3d[i]
-
         feature_dict = self.extract_feat(points, img=img, img_metas=img_metas,prev_bev_feats=prev_bev_feats,is_valid_mask=is_valid_mask,feat_or_dict=1)
         img_feats = feature_dict['img_feats']
         pts_feats = feature_dict['pts_feats']
@@ -1014,7 +1009,7 @@ class R4Det(MVXFasterRCNN):
         # visualization for test stage
         threshold = 0.3
         if self.visualize_on_test:
-            if gt_bboxes_3d is not None and self.use_box3d_supervision:
+            if draw_gt and self.use_box3d_supervision:
                 if img.dim() == 3 and img.size(0)== 3: img = img.unsqueeze(0)
                 if not isinstance(points, list): points = [points]
                 self.draw_gt_pred_figures_3d(points, img, gt_bboxes_3d, gt_labels_3d, img_metas, False, threshold, outs_pts=outs_pts)
@@ -1492,10 +1487,12 @@ class R4Det(MVXFasterRCNN):
                 segmentation = F.interpolate(segmentation, (h_down, w_down), mode='bilinear', align_corners=True)
             else:
                 segmentation = torch.zeros((1, 1, h_down, w_down)).to(device)
-            bbox_Mask = [batch_img_metas[0]['bbox_Mask']] if isinstance(batch_img_metas, list) else [
-                batch_img_metas['bbox_Mask']]
-            bbox_Mask = torch.tensor(np.stack(bbox_Mask, axis=0)).to(device).unsqueeze(1)
-            bbox_Mask = F.interpolate(bbox_Mask, (h_down, w_down), mode='bilinear', align_corners=True)
+            mask = batch_img_metas[0].get('bbox_Mask')
+            if mask is None:
+                bbox_Mask = torch.zeros((1, 1, h_down, w_down), device=device)
+            else:
+                bbox_Mask = torch.as_tensor(mask, device=device, dtype=torch.float32)[None, None]
+                bbox_Mask = F.interpolate(bbox_Mask, (h_down, w_down), mode='bilinear', align_corners=True)
 
         return batch_img_metas, gt_bboxes_3d, gt_labels_3d, gt_bboxes_2d, gt_labels_2d, depth_comple, bbox_Mask, segmentation, radar_depth, \
             cam_aware, img_aug_matrix, lidar_aug_matrix, bda_rot, gt_depths, gt_bev_mask, final_lidar2img

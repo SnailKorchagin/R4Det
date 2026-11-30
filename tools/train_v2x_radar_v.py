@@ -57,6 +57,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--load-from", default=None, help="Warm-start checkpoint weights.")
     parser.add_argument("--resume-from", default=None, help="Resume full training state.")
     parser.add_argument("--max-epochs", type=int, default=None, help="Override max_epochs.")
+    parser.add_argument("--stop-after-epoch", type=int, help="Stop at this completed epoch while preserving the original LR schedule.")
     parser.add_argument("--samples-per-gpu", type=int, default=None, help="Override batch size.")
     parser.add_argument("--workers-per-gpu", type=int, default=None, help="Override num_workers.")
     parser.add_argument("--lr", type=float, default=None, help="Override base learning rate.")
@@ -102,6 +103,34 @@ def set_seed(seed: int, deterministic: bool = False) -> None:
     if deterministic:
         torch.backends.cudnn.deterministic = True
         torch.backends.cudnn.benchmark = False
+
+
+class EpochSeededDataset(torch.utils.data.Dataset):
+    """Make each sample's augmentation independent of worker assignment."""
+
+    def __init__(self, dataset, seed, epoch):
+        self.dataset = dataset
+        self.seed = seed
+        self.epoch = epoch
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, index):
+        sample_seed = int(np.random.SeedSequence(
+            [self.seed, self.epoch, index]).generate_state(1)[0])
+        python_state = random.getstate()
+        numpy_state = np.random.get_state()
+        torch_state = torch.get_rng_state()
+        try:
+            random.seed(sample_seed)
+            np.random.seed(sample_seed)
+            torch.set_rng_state(torch.Generator().manual_seed(sample_seed).get_state())
+            return self.dataset[index]
+        finally:
+            random.setstate(python_state)
+            np.random.set_state(numpy_state)
+            torch.set_rng_state(torch_state)
 
 
 def compute_param_vector_norm(model: torch.nn.Module) -> float:
@@ -243,8 +272,6 @@ def main() -> None:
             if step.get("type") in ("ImageAug3D2", "GlobalRotScaleTransFlipAll"):
                 step["is_train"] = False
 
-    cfg.dump(str(work_dir / Path(args.config).name))
-
     dataset = build_dataset(cfg.data.train)
     samples_per_gpu = int(cfg.data.get("samples_per_gpu", 1))
     workers_per_gpu = int(cfg.data.get("workers_per_gpu", 0))
@@ -289,6 +316,7 @@ def main() -> None:
         }
 
     model_dp = MMDataParallel(model.cuda(), device_ids=[0])
+    model_dp.train()
     # Freeze requested top-level modules (with no_grad forward) for 8GB GPU memory budgets
     for mod_name in args.freeze_modules:
         submod = getattr(model_dp.module, mod_name, None)
@@ -384,6 +412,13 @@ def main() -> None:
     warmup_iters = max(0, min(int(args.warmup_iters), max(total_updates - 1, 0)))
     warmup_ratio = float(args.warmup_ratio)
 
+    end_epoch = max_epochs if args.stop_after_epoch is None else args.stop_after_epoch
+    if not 1 <= end_epoch <= max_epochs:
+        raise ValueError("--stop-after-epoch must be within the configured training budget")
+    lr_plan = dict(max_epochs=max_epochs, updates_per_epoch=updates_per_epoch,
+                   warmup_iters=warmup_iters, warmup_ratio=warmup_ratio,
+                   min_lr_ratio=min_lr_ratio, base_lrs=[group["lr"] for group in optimizer.param_groups])
+
     def _lr_lambda(step: int) -> float:
         if warmup_iters > 0 and step < warmup_iters:
             return warmup_ratio + (1.0 - warmup_ratio) * (float(step) / float(warmup_iters))
@@ -406,6 +441,12 @@ def main() -> None:
     resume_step_in_epoch = 0
     if args.resume_from:
         ckpt = torch.load(args.resume_from, map_location="cpu")
+        saved_plan = ckpt.get("meta", {}).get("lr_plan")
+        if saved_plan is None:
+            logging.warning("Legacy checkpoint has no LR plan. Resuming with the configured plan %s", lr_plan)
+        elif saved_plan != lr_plan:
+            raise ValueError(f"Resume LR plan mismatch: {saved_plan} vs {lr_plan}. "
+                             "Keep the original plan and use --stop-after-epoch to finish early.")
         incomp = model_dp.module.load_state_dict(ckpt["state_dict"], strict=False)
         if "optimizer" in ckpt:
             optimizer.load_state_dict(ckpt["optimizer"])
@@ -414,6 +455,10 @@ def main() -> None:
         if use_scaler and "scaler" in ckpt:
             scaler.load_state_dict(ckpt["scaler"])
         meta = ckpt.get("meta", {})
+        if meta.get("seed", args.seed) != args.seed:
+            raise ValueError("Resume seed differs from checkpoint")
+        if meta.get("mid_epoch") and not meta.get("sample_seeded_augmentation"):
+            logging.warning("Legacy mid-epoch checkpoint predates per-sample augmentation seeds")
         ckpt_bs = meta.get("samples_per_gpu")
         ckpt_acc = meta.get("grad_accum_steps")
         if ckpt_bs is not None and int(ckpt_bs) != samples_per_gpu:
@@ -438,6 +483,8 @@ def main() -> None:
         global_step = int(meta.get("iter", 0))
         if bool(meta.get("mid_epoch", False)):
             resume_step_in_epoch = int(meta.get("step_in_epoch", 0))
+        if start_epoch > end_epoch or (start_epoch == end_epoch and resume_step_in_epoch):
+            raise ValueError("Resume checkpoint is beyond the requested stopping epoch")
         load_info = {
             "mode": "resume_from",
             "path": args.resume_from,
@@ -455,6 +502,8 @@ def main() -> None:
             f"lr={optimizer.param_groups[0]['lr']:.6g}",
             flush=True,
         )
+
+    cfg.dump(str(work_dir / Path(args.config).name))
 
     # Snapshot trainable weights before training to verify real parameter updates
     params_before = snapshot_trainable_params(model_dp.module)
@@ -475,14 +524,15 @@ def main() -> None:
         "CLASSES": list(dataset.CLASSES),
         "config": args.config,
         "seed": args.seed,
+        "sample_seeded_augmentation": True,
         "samples_per_gpu": samples_per_gpu,
         "grad_accum_steps": grad_accum,
+        "lr_plan": lr_plan,
         "anchor_sizes": head_cfg.get("anchor_generator", {}).get("sizes"),
         "final_dim": list(cfg.get("ida_aug_conf", {}).get("final_dim", [])),
         "use_iou_branch": bool(head_cfg.get("use_iou_branch", False)),
     }
 
-    model_dp.train()
     if samples_per_gpu == 1:
         # BatchNorm layers on (B, C) / (B, C, 1, 1) tensors (camera MLP & ASPP global_avg_pool)
         # require B > 1 in train mode; keep BN running stats in eval mode for micro-batch=1 + grad_accum.
@@ -490,7 +540,7 @@ def main() -> None:
             if isinstance(module, torch.nn.modules.batchnorm._BatchNorm):
                 module.eval()
 
-    for epoch in range(start_epoch, max_epochs):
+    for epoch in range(start_epoch, end_epoch):
         ep_losses: List[float] = []
         ep_grad_norms: List[float] = []
         ep_t0 = time.perf_counter()
@@ -511,8 +561,9 @@ def main() -> None:
             remaining_batches = all_batches
 
         epoch_loader = torch.utils.data.DataLoader(
-            dataset,
+            EpochSeededDataset(dataset, args.seed, epoch),
             batch_sampler=remaining_batches,
+            generator=torch.Generator().manual_seed(args.seed + epoch),
             num_workers=loader.num_workers,
             collate_fn=loader.collate_fn,
             pin_memory=loader.pin_memory,
@@ -628,7 +679,7 @@ def main() -> None:
             }
         )
 
-        if (epoch + 1) % args.save_interval == 0 or (epoch + 1) == max_epochs:
+        if (epoch + 1) % args.save_interval == 0 or (epoch + 1) == end_epoch:
             ckpt_path = work_dir / f"epoch_{epoch + 1}.pth"
             save_checkpoint_state(
                 ckpt_path,
@@ -671,7 +722,8 @@ def main() -> None:
         "dataset_len": len(dataset),
         "samples_per_gpu": samples_per_gpu,
         "start_epoch": start_epoch,
-        "end_epoch": max_epochs,
+        "end_epoch": end_epoch,
+        "lr_plan": lr_plan,
         "final_iter": global_step,
         "final_lr": float(optimizer.param_groups[0]["lr"]),
         "device": torch.cuda.get_device_name(0),
