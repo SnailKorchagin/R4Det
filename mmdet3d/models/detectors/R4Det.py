@@ -14,7 +14,7 @@ from shapely.geometry import Polygon, box, Point
 from torchvision.utils import save_image
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
-from mmcv.runner.dist_utils import master_only
+from mmcv.runner.dist_utils import get_dist_info, master_only
 from mmdet.models import DETECTORS
 from mmdet.models.backbones.resnet import BasicBlock
 from mmdet3d.models import builder
@@ -384,6 +384,7 @@ class R4Det(MVXFasterRCNN):
             scale_matrix = torch.tensor([[scale_w_ratio, 0, 0], [0, scale_h_ratio, 0], [0, 0, 1]], device=device,
                                         dtype=torch.float32)
             intrins = scale_matrix @ aug_intrins_matrix[:3, :3]
+            intrins_inv = None
             for idx in range(pred_masks_per_img.shape[0]):
                 global_idx = global_idx_offset + idx
                 roi_box = pos_rois_per_img[idx, 1:]
@@ -428,7 +429,8 @@ class R4Det(MVXFasterRCNN):
                     -1), pixels_y.unsqueeze(1).expand(-1, num_samples_per_ray).reshape(-1)
 
                 # Full inverse of 3x3 augmented intrinsics on CPU avoids cuSOLVER workspace overhead.
-                intrins_inv = torch.linalg.inv(intrins.detach().cpu().float()).to(device)
+                if intrins_inv is None:
+                    intrins_inv = torch.linalg.inv(intrins.detach().cpu().float()).to(device)
                 pix_hom = torch.stack(
                     [all_pixels_x.float(), all_pixels_y.float(), torch.ones_like(all_depth_samples.float())],
                     dim=0,
@@ -663,23 +665,28 @@ class R4Det(MVXFasterRCNN):
             radar_decorate_img_feats = context.squeeze(1)
             pts_bev_feats = self.extract_pts_feat(points, img_metas)[0]
             h, w, z = self.voxelpainting_points.shape[:3]
-            points_vis = [
-                torch.cat([points[i], torch.zeros((points[i].shape[0], self.img_channels), device=context.device)],
-                          dim=-1) for i in range(B)]
-
             input_points = [self.voxelpainting_points.reshape(-1, 3).to(context.device) for _ in range(B)]
             start_time = time.time()
             all_decorated_points = self.voxelpainting_depth_aware(radar_decorate_img_feats, rangeview_logit.sigmoid(),
                                                                   depth, input_points, projection)
             end_time = time.time()
 
-            if self.training or self.visualize_on_test:
-                feature_sum = [torch.sum(all_decorated_points[i][:, 5:], dim=1) for i in range(B)]
-                topk_indice = [torch.topk(feature_sum[i], 200)[1] for i in range(B)]
-                decorated_points_vis = [all_decorated_points[i][topk_indice[i]] for i in range(B)]
-                self.draw_pts_completion(img_metas, decorated_points_vis, points_vis, gt_bboxes_3d, gt_labels_3d,
-                                         plot_mode='context_voxelpainting',
-                                         points_type='voxelpainting')
+            if (self.training or self.visualize_on_test) and get_dist_info()[0] == 0:
+                self.vis_time_point += 1
+                if self.vis_time_point % self.SAVE_INTERVALS == 0:
+                    with torch.no_grad():
+                        points_vis = [
+                            torch.cat([p, p.new_zeros((len(p), self.img_channels))], dim=-1)
+                            for p in points
+                        ]
+                        decorated_points_vis = []
+                        for painted in all_decorated_points:
+                            scores = painted[:, 5:].sum(dim=1)
+                            indices = scores.topk(min(200, len(scores))).indices
+                            decorated_points_vis.append(painted[indices])
+                        self.draw_pts_completion(
+                            img_metas, decorated_points_vis, points_vis, gt_bboxes_3d, gt_labels_3d,
+                            plot_mode='context_voxelpainting', points_type='voxelpainting')
             all_decorated_points = [all_decorated_points[i][:, self.pts_dim:] for i in range(B)]
             paint_bev = [x.view(1, h, w, z, -1) for x in all_decorated_points]
             paint_bev = torch.cat(paint_bev, dim=0)  # B H W Z C
@@ -1746,8 +1753,6 @@ class R4Det(MVXFasterRCNN):
     @master_only
     def draw_pts_completion(self, img_metas, gt_points, pd_points, gt_bboxes_3d=None, gt_labels_3d=None,
                             plot_mode='distance', points_type='pointpainting'):
-        if points_type == 'voxelpainting': self.vis_time_point += 1
-        if not self.vis_time_point % self.SAVE_INTERVALS == 0: return
         if self.training:
             figures_path_point = self.figures_path_point_train
         else:

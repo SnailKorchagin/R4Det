@@ -277,15 +277,6 @@ class AnchorTrainMixin(object):
             assign_result = bbox_assigner.assign(anchors, gt_bboxes,
                                                  gt_bboxes_ignore, gt_labels)
 
-            ###############
-            num_potential_pos = (assign_result.gt_inds > 0).sum().item()
-            max_iou = assign_result.max_overlaps.max().item() if num_valid_anchors > 0 and len(gt_bboxes) > 0 else 0
-            # print("\n" + ">>>" * 10 + " 对拍点 A (Assigner 输出) " + ">>>" * 10)
-            # print(f"  - Assigner 找到的潜在正样本数量: {num_potential_pos}")
-            # print(f"  - 所有 Anchors 的最大 IoU: {max_iou:.4f}")
-            # print(">>>" * 30)
-
-
             sampling_result = self.bbox_sampler.sample(assign_result, anchors,
                                                        gt_bboxes)
 

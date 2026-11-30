@@ -121,25 +121,22 @@ class GeometryDepth_Net(BaseModule):
         depth_gaussian_labels = depth_gaussian_labels.view(B, H, W, self.D)
         depth_preds = depth_preds.permute(0, 2, 3, 1).contiguous().view(B, H, W, self.D)
 
-        # saving train depth estimating images
-        # self.draw_depth(depth_labels, depth_preds, depth_gaussian_labels, img, extra_depth, precise_depth, radar_depth, show = B)
+        target = depth_gaussian_labels[fg_mask].float()
+        prediction = depth_preds[fg_mask].float()
+        if prediction.shape[0] == 0:
+            return prediction.sum()
 
-        depth_gaussian_labels = depth_gaussian_labels[fg_mask]
-        depth_preds = depth_preds[fg_mask]
-        pv_foreground_logit = rangeview_logit.squeeze(1)[fg_mask]
-        if depth_preds.shape[0] == 0:
-            return depth_preds.sum() * 0.0
-
-        # sparse radar depth make edge bad, thus need stronger depth supervision 'foreground-aware'
+        # Truncation at the depth range edges removes Gaussian probability mass.
+        eps = torch.finfo(prediction.dtype).eps
+        target = target / target.sum(dim=-1, keepdim=True).clamp_min(eps)
+        prediction = prediction.clamp_min(eps)
+        prediction = prediction / prediction.sum(dim=-1, keepdim=True)
+        kl_per_pixel = F.kl_div(prediction.log(), target, reduction='none').sum(dim=-1)
+        kl_per_pixel = kl_per_pixel.clamp_min(0)
         if self.use_radar_depth:
-            kl_loss = F.kl_div(torch.log(depth_preds.float() + 1e-4), depth_gaussian_labels.float(), reduction='none', log_target=False)
-            weighted_kl_loss = kl_loss * (1 + self.alpha * pv_foreground_logit.float().unsqueeze(-1))
-            depth_loss = weighted_kl_loss.sum() / max(weighted_kl_loss.shape[0], 1)
-        else:
-            depth_loss = F.kl_div(torch.log(depth_preds.float() + 1e-4), depth_gaussian_labels.float(), reduction='batchmean',
-                                  log_target=False)
-
-        return depth_loss
+            foreground = rangeview_logit.squeeze(1)[fg_mask].float()
+            kl_per_pixel = kl_per_pixel * (1 + self.alpha * foreground)
+        return kl_per_pixel.mean()
 
     def get_depth_loss(self, depth_labels, depth_preds, precise_depth, rangeview_logit, my_gt_depth=None,
                        img_metas=None):
@@ -168,7 +165,7 @@ class GeometryDepth_Net(BaseModule):
         return dict(depth_loss_prob=depth_loss_prob, depth_loss_abs=depth_loss_abs)
         '''
         depth_loss_sam2=0.0
-        if self.loss_abs_weight > 0 and my_gt_depth is not None:
+        if self.loss_sam2_weight > 0 and my_gt_depth is not None:
             mask = (my_gt_depth > self.cam_depth_range[0]) & \
                    (my_gt_depth < self.cam_depth_range[1])
             if mask.sum() > 0:
@@ -182,12 +179,6 @@ class GeometryDepth_Net(BaseModule):
             depth_loss_sam2=self.loss_sam2_weight * depth_loss_sam2
         )
 
-        lidar_presence_mask_orig = (depth_labels > 0).float()
-
-        lidar_presence_mask_down = F.max_pool2d(lidar_presence_mask_orig, kernel_size=self.downsample,
-                                                stride=self.downsample)
-        lidar_presence_mask = lidar_presence_mask_down.squeeze(1).bool()
-
         if self.relative_loss_weight > 0 and my_gt_depth is not None:
 
             pred_depth_for_loss = precise_depth.squeeze(1)
@@ -196,14 +187,6 @@ class GeometryDepth_Net(BaseModule):
                                             min=self.cam_depth_range[0],
                                             max=self.cam_depth_range[1] - self.cam_depth_range[2])
 
-            # no_lidar_mask = ~lidar_presence_mask
-
-            # B, H, W = my_gt_depth.shape
-            # sky_mask = torch.ones_like(my_gt_depth, dtype=torch.bool, device=my_gt_depth.device)
-            # sky_height_threshold = int(H * 0.2)
-            # sky_mask[:, :sky_height_threshold, :] = False
-            # hybrid_weight_map = torch.full_like(my_gt_depth, fill_value=no_lidar_region_weight)
-            # hybrid_weight_map[lidar_presence_mask] = with_lidar_region_weight
             segmentation_masks = [meta['segmentation'] for meta in img_metas]
 
             seg_mask_tensor_bool = torch.from_numpy(np.stack(segmentation_masks)).to(pred_depth_for_loss.device).bool()

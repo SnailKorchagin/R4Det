@@ -20,6 +20,7 @@ import os
 import random
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -35,6 +36,7 @@ from mmcv.parallel import MMDataParallel
 from mmcv.runner import build_optimizer, load_checkpoint
 
 from mmdet3d.datasets import build_dataloader, build_dataset
+from mmdet3d.datasets.v2x_radar_v_utils import normalize_frame_id
 from mmdet3d.models import build_model
 
 
@@ -514,6 +516,9 @@ def main() -> None:
     torch.cuda.reset_peak_memory_stats()
 
     epoch_losses: List[Dict[str, Any]] = []
+    delivered_frames = Counter()
+    depth_sources = Counter()
+    substituted_frames = 0
     all_grads_finite = True
     amp_skipped_steps = 0
     any_nan_loss = False
@@ -572,6 +577,18 @@ def main() -> None:
 
         for offset, batch in enumerate(epoch_loader):
             step_idx = skip_steps + offset
+            if "img_metas" in batch:
+                frame_pairs = batch["img_metas"].data[0]
+                for index, (_, meta) in zip(remaining_batches[offset], frame_pairs):
+                    image = dataset.data_infos[index]["image"]
+                    requested_id = normalize_frame_id(image.get("frame_id") or image["image_idx"])
+                    actual_id = normalize_frame_id(meta["frame_id"])
+                    delivered_frames[actual_id] += 1
+                    substituted_frames += int(requested_id != actual_id)
+                    source = meta.get("gt_depths_source", "unavailable")
+                    if source not in ("radar_depth_fallback", "zeros_fallback", "unavailable"):
+                        source = "lidar_file"
+                    depth_sources[source] += 1
             with torch.cuda.amp.autocast(enabled=args.amp, dtype=amp_dtype):
                 losses = model_dp(return_loss=True, **batch)
                 total_loss, log_vars = parse_losses(losses)
@@ -720,6 +737,11 @@ def main() -> None:
         "work_dir": str(work_dir),
         "train_ann_file": cfg.data.train.ann_file,
         "dataset_len": len(dataset),
+        "sampling_this_run": {
+            "delivered_frame_counts": dict(delivered_frames),
+            "substituted_samples": substituted_frames,
+            "depth_source_counts": dict(depth_sources),
+        },
         "samples_per_gpu": samples_per_gpu,
         "start_epoch": start_epoch,
         "end_epoch": end_epoch,
