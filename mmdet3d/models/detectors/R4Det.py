@@ -421,8 +421,8 @@ class R4Det(MVXFasterRCNN):
                                                                                                                      num_samples_per_ray).reshape(
                     -1), pixels_y.unsqueeze(1).expand(-1, num_samples_per_ray).reshape(-1)
 
-                # Full inverse of augmented intrinsics preserves off-diagonal terms from image rotation.
-                intrins_inv = torch.linalg.inv(intrins.float())
+                # Full inverse of 3x3 augmented intrinsics on CPU avoids cuSOLVER workspace overhead.
+                intrins_inv = torch.linalg.inv(intrins.detach().cpu().float()).to(device)
                 pix_hom = torch.stack(
                     [all_pixels_x.float(), all_pixels_y.float(), torch.ones_like(all_depth_samples.float())],
                     dim=0,
@@ -648,7 +648,7 @@ class R4Det(MVXFasterRCNN):
                 rangeview_logit_sigmoid).to(context.device)
             min_vals = torch.min(mask_reweighted.reshape(B, -1), dim=1)[0].reshape(B, 1, 1, 1)
             max_vals = torch.max(mask_reweighted.reshape(B, -1), dim=1)[0].reshape(B, 1, 1, 1)
-            mask_reweighted = (mask_reweighted - min_vals) / (max_vals - min_vals)
+            mask_reweighted = (mask_reweighted - min_vals) / (max_vals - min_vals).clamp(min=1e-6)
             rangeview_logit_sigmoid = mask_reweighted
         else:
             rangeview_logit = None

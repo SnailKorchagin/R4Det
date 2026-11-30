@@ -178,6 +178,12 @@ def save_checkpoint_state(
         "state_dict": model.state_dict(),
         "optimizer": optimizer.state_dict(),
         "scheduler": scheduler.state_dict(),
+        "rng_state": {
+            "python": random.getstate(),
+            "numpy": np.random.get_state(),
+            "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        },
         "meta": {
             **meta,
             "epoch": epoch,
@@ -355,9 +361,23 @@ def main() -> None:
         betas=tuple(cfg.optimizer.get("betas", (0.95, 0.99))),
         weight_decay=base_wd,
     )
+    def _build_epoch_batches(ep_idx: int) -> List[List[int]]:
+        n = len(dataset)
+        if args.no_aug:
+            indices = list(range(n))
+        else:
+            rng = np.random.RandomState(int(args.seed) + int(ep_idx))
+            indices = rng.permutation(n).tolist()
+        drop_last = n >= samples_per_gpu
+        return [
+            indices[i : i + samples_per_gpu]
+            for i in range(0, n, samples_per_gpu)
+            if (not drop_last) or (i + samples_per_gpu <= n)
+        ]
+
     max_epochs = int(cfg.runner.max_epochs)
     grad_accum = max(1, int(args.grad_accum_steps))
-    total_batches = len(loader)
+    total_batches = len(_build_epoch_batches(0))
     updates_per_epoch = max(1, math.ceil(total_batches / float(grad_accum)))
     total_updates = max(1, max_epochs * updates_per_epoch)
     min_lr_ratio = float(cfg.lr_config.get("min_lr_ratio", 1e-5))
@@ -394,6 +414,26 @@ def main() -> None:
         if use_scaler and "scaler" in ckpt:
             scaler.load_state_dict(ckpt["scaler"])
         meta = ckpt.get("meta", {})
+        ckpt_bs = meta.get("samples_per_gpu")
+        ckpt_acc = meta.get("grad_accum_steps")
+        if ckpt_bs is not None and int(ckpt_bs) != samples_per_gpu:
+            raise RuntimeError(
+                f"Resume batch size mismatch: checkpoint samples_per_gpu={ckpt_bs} vs current={samples_per_gpu}"
+            )
+        if ckpt_acc is not None and int(ckpt_acc) != grad_accum:
+            raise RuntimeError(
+                f"Resume grad_accum mismatch: checkpoint grad_accum_steps={ckpt_acc} vs current={grad_accum}"
+            )
+        rng_state = ckpt.get("rng_state")
+        if isinstance(rng_state, dict):
+            if rng_state.get("python") is not None:
+                random.setstate(rng_state["python"])
+            if rng_state.get("numpy") is not None:
+                np.random.set_state(rng_state["numpy"])
+            if rng_state.get("torch") is not None:
+                torch.set_rng_state(rng_state["torch"])
+            if rng_state.get("cuda") is not None and torch.cuda.is_available():
+                torch.cuda.set_rng_state_all(rng_state["cuda"])
         start_epoch = int(meta.get("epoch", 0))
         global_step = int(meta.get("iter", 0))
         if bool(meta.get("mid_epoch", False)):
@@ -426,6 +466,7 @@ def main() -> None:
 
     epoch_losses: List[Dict[str, Any]] = []
     all_grads_finite = True
+    amp_skipped_steps = 0
     any_nan_loss = False
     t_start = time.perf_counter()
     last_save_time = t_start
@@ -440,21 +481,6 @@ def main() -> None:
         "final_dim": list(cfg.get("ida_aug_conf", {}).get("final_dim", [])),
         "use_iou_branch": bool(head_cfg.get("use_iou_branch", False)),
     }
-
-    def _build_epoch_batches(ep_idx: int) -> List[List[int]]:
-        n = len(dataset)
-        if args.no_aug:
-            indices = list(range(n))
-        else:
-            rng = np.random.RandomState(int(args.seed) + int(ep_idx))
-            indices = rng.permutation(n).tolist()
-        drop_last = n >= samples_per_gpu
-        batches = [
-            indices[i : i + samples_per_gpu]
-            for i in range(0, n, samples_per_gpu)
-            if (not drop_last) or (i + samples_per_gpu <= n)
-        ]
-        return batches
 
     model_dp.train()
     if samples_per_gpu == 1:
@@ -503,7 +529,9 @@ def main() -> None:
                 any_nan_loss = True
                 raise RuntimeError(f"Non-finite loss at epoch {epoch + 1} step {step_idx + 1}: {log_vars}")
 
-            scaled_loss = total_loss / float(grad_accum)
+            window_start = (step_idx // grad_accum) * grad_accum
+            actual_accum = min(grad_accum, total_batches - window_start)
+            scaled_loss = total_loss / float(actual_accum)
             if use_scaler:
                 scaler.scale(scaled_loss).backward()
             else:
@@ -520,12 +548,13 @@ def main() -> None:
                 )
                 grad_norm = float(grad_norm_t.detach().cpu().item())
                 if not math.isfinite(grad_norm):
+                    all_grads_finite = False
                     if use_scaler:
+                        amp_skipped_steps += 1
                         scaler.step(optimizer)
                         scaler.update()
                         optimizer.zero_grad(set_to_none=True)
                         continue
-                    all_grads_finite = False
                     raise RuntimeError(f"Non-finite grad_norm={grad_norm} at epoch {epoch + 1} step {step_idx + 1}")
 
                 if use_scaler:
@@ -650,6 +679,7 @@ def main() -> None:
         "elapsed_seconds": round(time.perf_counter() - t_start, 3),
         "load_info": load_info,
         "all_grads_finite": all_grads_finite,
+        "amp_skipped_steps": amp_skipped_steps,
         "any_nan_loss": any_nan_loss,
         "param_update": param_delta,
         "epoch_losses": epoch_losses,

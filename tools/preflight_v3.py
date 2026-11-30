@@ -43,6 +43,9 @@ from tools.train_v2x_radar_v import parse_losses
 def main() -> None:
     logging.getLogger("mmcv").setLevel(logging.ERROR)
     assert torch.cuda.is_available(), "CUDA GPU is required for preflight_v3.py"
+    np.random.seed(42)
+    torch.manual_seed(42)
+    torch.cuda.manual_seed_all(42)
 
     cfg = Config.fromfile("configs/r4det/V2X-Radar-V-R4Det_single_frame.py")
     cfg.model.pretrained = None
@@ -130,7 +133,8 @@ def main() -> None:
 
     loader_tr = build_dataloader(ds_train, samples_per_gpu=1, workers_per_gpu=0, dist=False, shuffle=False)
     batch_tr = next(iter(loader_tr))
-    with torch.cuda.amp.autocast(enabled=True, dtype=torch.float16):
+    # Use FP32 for random-init scratch check (random MRF3Net/deformable attn can overflow FP16 before warm-start)
+    with torch.cuda.amp.autocast(enabled=False):
         losses = model_dp(return_loss=True, **batch_tr)
         total_loss, log_vars = parse_losses(losses)
 

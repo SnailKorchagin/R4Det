@@ -76,6 +76,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vis-score-thr", type=float, default=0.05, help="Score threshold for BEV visualization.")
     parser.add_argument("--max-vis-frames", type=int, default=20, help="Max frames to render for HTML showcase.")
     parser.add_argument("--train-metrics", default=None, help="Optional train_metrics.jsonl path for training curves.")
+    parser.add_argument(
+        "--allow-config-mismatch",
+        action="store_true",
+        help="Allow evaluating a checkpoint whose anchor_sizes/final_dim/conv_iou differ from --config.",
+    )
     return parser.parse_args()
 
 
@@ -280,28 +285,28 @@ def main() -> None:
     ckpt_meta = ckpt.get("meta", {})
     cfg_sizes = cfg.model.get("pts_bbox_head", {}).get("anchor_generator", {}).get("sizes")
     ckpt_sizes = ckpt_meta.get("anchor_sizes")
+    mismatches = []
     if ckpt_sizes is not None and cfg_sizes is not None and ckpt_sizes != cfg_sizes:
-        print(
-            f"[Eval Warning] Checkpoint anchor_sizes={ckpt_sizes} != config anchor_sizes={cfg_sizes}; "
-            "evaluating with a mismatched config will distort box decoding.",
-            flush=True,
-        )
+        mismatches.append(f"anchor_sizes checkpoint={ckpt_sizes} vs config={cfg_sizes}")
     cfg_dim = list(cfg.get("ida_aug_conf", {}).get("final_dim_test", []))
     ckpt_dim = ckpt_meta.get("final_dim")
     if ckpt_dim is not None and cfg_dim and list(ckpt_dim) != cfg_dim:
-        print(
-            f"[Eval Warning] Checkpoint final_dim={ckpt_dim} != config final_dim_test={cfg_dim}.",
-            flush=True,
-        )
+        mismatches.append(f"final_dim checkpoint={ckpt_dim} vs config={cfg_dim}")
     head = getattr(model, "pts_bbox_head", None)
+    missing_iou = []
     if head is not None and getattr(head, "use_iou_branch", False):
         missing_iou = [k for k in incomp.missing_keys if "conv_iou" in k]
         if missing_iou:
-            print(
-                f"[Eval Warning] Checkpoint lacks {missing_iou}; disabling use_iou_branch "
-                "so randomly initialized conv_iou weights cannot distort box ranking.",
-                flush=True,
+            mismatches.append(f"missing conv_iou keys {missing_iou} (old v1/v2 checkpoint loaded with v3 config?)")
+    if mismatches:
+        msg = "Checkpoint/config mismatch detected: " + "; ".join(mismatches)
+        if not args.allow_config_mismatch:
+            raise RuntimeError(
+                msg + ". Use the checkpoint's original config (or pass --allow-config-mismatch explicitly)."
             )
+        print(f"[Eval Warning] {msg}", flush=True)
+        if missing_iou and head is not None:
+            print("[Eval Warning] Disabling use_iou_branch due to missing conv_iou keys.", flush=True)
             head.use_iou_branch = False
     model.CLASSES = ckpt_meta.get("CLASSES", dataset.CLASSES)
     model_dp = MMDataParallel(model.cuda().eval(), device_ids=[0])
