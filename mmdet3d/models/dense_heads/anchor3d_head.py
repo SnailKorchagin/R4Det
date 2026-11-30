@@ -459,6 +459,26 @@ class Anchor3DHead(BaseModule, AnchorTrainMixin):
                         self.loss_iou_weight)
                 else:
                     loss_iou_lvl = iou_pred_flat.sum() * 0.0
+                # Also supervise top-K highest-cls negative anchors toward IoU=0
+                # so off-center/ghost boxes are suppressed instead of keeping ~0.5 IoUness.
+                neg_mask = ((labels_flat == self.num_classes) &
+                            (label_weights_list[lvl_idx].reshape(-1) > 0))
+                neg_inds = neg_mask.nonzero(as_tuple=False).reshape(-1)
+                if len(neg_inds) > 0:
+                    cls_max_neg = cls_scores[lvl_idx].detach().permute(
+                        0, 2, 3, 1).reshape(-1, self.num_classes).max(
+                            dim=1).values[neg_inds]
+                    k_neg = min(int(neg_inds.numel()), max(len(pos_inds) * 3, 64))
+                    _, topk_rel = torch.topk(cls_max_neg, k_neg)
+                    hard_neg_inds = neg_inds[topk_rel]
+                    neg_iou_pred = iou_pred_flat[hard_neg_inds].sigmoid()
+                    loss_iou_neg = (
+                        F.smooth_l1_loss(
+                            neg_iou_pred,
+                            torch.zeros_like(neg_iou_pred),
+                            beta=1.0 / 9.0,
+                            reduction='mean') * 0.25 * self.loss_iou_weight)
+                    loss_iou_lvl = loss_iou_lvl + loss_iou_neg
                 losses_iou.append(loss_iou_lvl)
             loss_dict['loss_iou'] = losses_iou
 
