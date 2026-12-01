@@ -730,6 +730,11 @@ def main() -> None:
                 flush=True,
             )
 
+    delivered_counts_path = work_dir / "delivered_frame_counts.json"
+    delivered_counts_path.write_text(
+        json.dumps(dict(sorted(delivered_frames.items())), indent=2) + "\n",
+        encoding="utf-8",
+    )
     param_delta = compute_param_delta_norm(model_dp.module, params_before)
     summary = {
         "status": "ok",
@@ -738,9 +743,11 @@ def main() -> None:
         "train_ann_file": cfg.data.train.ann_file,
         "dataset_len": len(dataset),
         "sampling_this_run": {
-            "delivered_frame_counts": dict(delivered_frames),
+            "total_delivered_samples": int(sum(delivered_frames.values())),
+            "unique_delivered_frames": len(delivered_frames),
             "substituted_samples": substituted_frames,
             "depth_source_counts": dict(depth_sources),
+            "delivered_frame_counts_file": str(delivered_counts_path),
         },
         "samples_per_gpu": samples_per_gpu,
         "start_epoch": start_epoch,
